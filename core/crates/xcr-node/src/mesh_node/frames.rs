@@ -130,6 +130,7 @@ impl NodeState {
                     let now = Instant::now();
                     let plain = peer.session.open(&frame.payload, now).ok()?;
                     peer.last_heard = now;
+                    peer.telemetry.record_rx_frame(frame.payload.len() as u64);
                     Some((peer.address, plain, now))
                 })
             else {
@@ -148,6 +149,10 @@ impl NodeState {
                     && let Some((id, meta_bytes)) =
                         xcr_p2p::p2p::decode_encrypted_stealth_lookup_reply(&plaintext)
                 {
+                    if let Some(peer) = self.peers.sessions.get_mut(&src) {
+                        peer.telemetry
+                            .record_rx_category(local_telemetry::TrafficCategory::Sync);
+                    }
                     self.ingest_peer_stealth_address_lookup(id, meta_bytes);
                 }
                 return Ok(Flow::Continue);
@@ -173,20 +178,38 @@ impl NodeState {
                         &P2pMessage::GossipAck { id },
                     );
                     if !self.peers.gossip_outbox.first_delivery(src, id) {
+                        if let Some(peer) = self.peers.sessions.get_mut(&src) {
+                            peer.telemetry
+                                .record_rx_category(local_telemetry::TrafficCategory::Gossip);
+                        }
                         return Ok(Flow::Continue);
                     }
                     match P2pMessage::decode(&payload) {
                         Some(P2pMessage::ReliableGossip { .. } | P2pMessage::GossipAck { .. })
-                        | None => return Ok(Flow::Continue),
+                        | None => {
+                            if let Some(peer) = self.peers.sessions.get_mut(&src) {
+                                peer.telemetry
+                                    .record_rx_category(local_telemetry::TrafficCategory::Gossip);
+                            }
+                            return Ok(Flow::Continue);
+                        }
                         Some(inner) => inner,
                     }
                 }
                 P2pMessage::GossipAck { id } => {
+                    if let Some(peer) = self.peers.sessions.get_mut(&src) {
+                        peer.telemetry
+                            .record_rx_category(local_telemetry::TrafficCategory::Gossip);
+                    }
                     self.peers.gossip_outbox.acked(src, id);
                     return Ok(Flow::Continue);
                 }
                 other => other,
             };
+            if let Some(peer) = self.peers.sessions.get_mut(&src) {
+                peer.telemetry
+                    .record_rx_category(local_telemetry::classify_p2p_message(&msg));
+            }
 
             match msg {
                 // Unwrapped above.
@@ -276,11 +299,17 @@ impl NodeState {
                     {
                         // M-3 / BI-H02: Always encrypt stealth lookup replies over the established
                         // `xcr_p2p::Session` using canonical `xcr_wire_protocol::p2p` framing.
-                        let _ = self.peers.endpoint.send_1rtt_raw(
-                            src,
-                            ChannelTag::P2pEncryptedMesh,
-                            &sealed,
-                        );
+                        if self
+                            .peers
+                            .endpoint
+                            .send_1rtt_raw(src, ChannelTag::P2pEncryptedMesh, &sealed)
+                            .is_ok()
+                        {
+                            peer.telemetry.record_tx(
+                                sealed.len() as u64,
+                                local_telemetry::TrafficCategory::Sync,
+                            );
+                        }
                     }
                 }
                 msg @ P2pMessage::ValidatorKeyBundle { .. } => {

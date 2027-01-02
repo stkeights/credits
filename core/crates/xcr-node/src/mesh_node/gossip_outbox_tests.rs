@@ -124,6 +124,7 @@ fn epidemic_gossip_bounds_fanout_and_per_peer_outbox_prevents_saturation() {
                 since: now,
                 outbound: i % 2 == 0,
                 v4_inbound_flight4_pending: false,
+                telemetry: PeerTelemetryState::default(),
             },
         );
     }

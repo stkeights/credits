@@ -5,6 +5,8 @@ exclude = [
     "apps/mobile/ios",
 ]
 members = [
+    "crates/xcr-mia-gpu",
+    "crates/xcr-mia-ui",
     "crates/xcr-ui/crates/xcr-ui",
     "crates/xcr-ui/crates/xcr-multichain",
     "apps/desktop/crates/xcr-desktop",

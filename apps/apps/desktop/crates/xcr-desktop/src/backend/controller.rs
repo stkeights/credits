@@ -1,580 +1,1180 @@
-// ============================================================================================== //
-//                          ..::-----::..                                                         //
-//                    ..::--=============--::..                     CREDITS (XCR)                 //
-//              ..::--=========================--::..               ----------------------------- //
-//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
-//  ..::--==================-------------==================--::..                                 //
-// :==================-------------------------==================:  INTEGRITY                     //
-// :==============---------------------------------==============:  INNOVATION                    //
-// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
-// :=========--------###---------------------###--------=========:                                //
-// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
-// :=========--------#####-----------------#####--------=========:  AGPL-3.0-only                 //
-// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
-// :---------======###############################======---------:                                //
-// :---------======###############################======---------:  ----------------------------- //
-// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
-// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
-//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
-//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
-//  :----------=============######+######=============----------:   xgdo xgfu                     //
-//   :----------=============###########=============----------:    ----------------------------- //
-//    :----------=============#########=============----------:                                   //
-//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
-//      :-----------============#####============-----------:                                     //
-//        :-----------===========###===========-----------:                                       //
-//         :------------==========#==========------------:                                        //
-//           :-------------===============-------------:                                          //
-//             ::---------------=====---------------::                                            //
-//                ::-------------------------------::                                             //
-//                   ::-------------------------::                                                //
-//                       :::---------------:::                                                    //
-//                            :::::::::::                                                         //
-// ============================================================================================== //
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Non-blocking desktop backend controller owning the background worker thread,
+//! `Arc<RwLock<DesktopSnapshot>>`, multi-wallet session cache, local encrypted Address Book,
+//! node/miner manager, and asynchronous live status/explorer polling.
 
-//! [`DesktopController`]: loads the wallet and settings at startup and spawns the worker threads.
-
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
-use std::time::{Duration, Instant};
-use std::{env, fs, thread};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use xcr_node::{register_gpu_zk_prover, set_gpu_zk_boost_enabled, set_ponc_miner_threads};
+use xcr_console_node::Layout;
+use xcr_console_sys::sanitize_terminal_text;
+use xcr_console_wallet::{WalletSessionService, WatchOnlyDescriptor};
 use xcr_primitives::Address;
-use xcr_sdk::{
-    ZeroizingSeed, encode_mnemonic_24, format_backup_card_24, is_encrypted_wallet_bytes,
-    open_wallet_bytes,
+use xcr_sdk::{SlotRole, ZeroizingSeed};
+
+use crate::backend::node_manager::NodeManager;
+use crate::backend::status_client;
+use crate::domain::address_book::{AddressBook, AddressBookSession};
+use crate::domain::state::{
+    ActivityRow, BannerLevel, BannerNotice, DesktopCommand, DesktopSnapshot, NodeRunMode,
+    SPARKLINE_HISTORY_CAP, SecuritySummary,
 };
-use xcr_wallet::fiat_escrow::load_fiat_escrows;
+use crate::domain::status_feed::{ExplorerNetworkSummary, LoadState, NetworkStatusFeed};
+use crate::domain::wallet_catalog::{WalletKind, discover_wallets, slugify_wallet_name};
 
-use crate::gpu_wgpu::WgpuZkProver;
-use crate::updater::cleanup_old_binary_on_startup;
+const WORKER_TICK: Duration = Duration::from_millis(120);
+const TELEMETRY_INTERVAL: Duration = Duration::from_secs(1);
+const WALLET_BALANCE_INTERVAL: Duration = Duration::from_secs(5);
+const STATUS_FEED_INTERVAL: Duration = Duration::from_secs(30);
 
-use super::command::UserCommand;
-use super::dispatch::handle_command;
-use super::node_supervisor::ensure_node_running;
-use super::persist::{apply_settings_text, load_vault_state_for_mode};
-use super::poller::poll_network_and_wallet;
-use super::rpc_pool::PollerRpcPool;
-use super::session::{
-    apply_cached_identity, apply_derived_identity, derive_identity_from_seed_for_wallet,
-    read_identity_cache,
-};
-use super::snapshot::{
-    ActiveNetworkMode, SharedUiState, UiSnapshot, lock_unpoisoned, mutate_state, read_state,
-};
-use super::updates::run_background_update_cycle;
-use super::wallet_move_ops::note_seed_check;
-use super::{UnlockedSeed, wallet_route};
-
-/// Maximum time `shutdown_and_join()` waits for the command processor thread to flush
-/// embedded nodes via `ShutdownDaemon` and exit before returning so app exit never hangs.
-const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(12);
-
-/// Signals `worker_done` whenever the command processor thread exits (normal shutdown or panic).
-struct SignalWorkerDone(Arc<(Mutex<bool>, Condvar)>);
-
-impl Drop for SignalWorkerDone {
-    fn drop(&mut self) {
-        let (lock, cvar) = &*self.0;
-        let mut done = lock_unpoisoned(lock);
-        *done = true;
-        cvar.notify_all();
-    }
+struct ActiveWalletSession {
+    path: PathBuf,
+    master_seed: ZeroizingSeed,
+    role: SlotRole,
+    account_address: Address,
 }
 
+enum StatusFetchResult {
+    StatusFeed(Box<Result<NetworkStatusFeed, String>>),
+    Explorer(Result<ExplorerNetworkSummary, String>),
+}
+
+/// Thread-safe handle held by the native UI loop (`xcr-mia-ui`).
+///
+/// Every call to [`Self::snapshot`] and [`Self::send`] is strictly non-blocking.
 pub struct DesktopController {
-    pub app_dir: PathBuf,
-    pub state: SharedUiState,
-    pub cmd_tx: mpsc::Sender<UserCommand>,
-    unlocked_seed: Arc<Mutex<Option<UnlockedSeed>>>,
-    worker_handle: Mutex<Option<thread::JoinHandle<()>>>,
-    worker_done: Arc<(Mutex<bool>, Condvar)>,
-}
-
-pub fn default_app_data_dir() -> PathBuf {
-    if let Ok(appdata) = env::var("APPDATA")
-        && !appdata.is_empty()
-    {
-        return PathBuf::from(appdata).join("Credits");
-    }
-    if let Ok(home) = env::var("HOME")
-        && !home.is_empty()
-    {
-        #[cfg(target_os = "macos")]
-        {
-            return PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("Credits");
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            return PathBuf::from(home).join(".credits-desktop");
-        }
-    }
-    PathBuf::from("./credits-desktop-data")
+    snapshot: Arc<RwLock<DesktopSnapshot>>,
+    tx: Sender<DesktopCommand>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl DesktopController {
-    pub fn start(egui_ctx: eframe::egui::Context) -> Self {
-        cleanup_old_binary_on_startup();
-        let app_dir = default_app_data_dir();
-        let _ = xcr_secrets::ensure_owner_only_dir(&app_dir);
-        // After an update, the command line tool beside the app becomes this release's too.
-        crate::bundled_cli::refresh_in_background(app_dir.clone());
-
-        let unlocked_seed: Arc<Mutex<Option<UnlockedSeed>>> = Arc::new(Mutex::new(None));
-        let (cmd_tx, cmd_rx) = mpsc::channel::<UserCommand>();
-
-        let (state, initial_earning, initial_mainnet) = bootstrap_wallet(&app_dir, &unlocked_seed);
-        let controller = Self {
-            app_dir,
-            state,
-            cmd_tx,
-            unlocked_seed,
-            worker_handle: Mutex::new(None),
-            worker_done: Arc::new((Mutex::new(false), Condvar::new())),
+    /// Starts the production background controller for `layout`.
+    pub fn start(layout: Layout) -> Self {
+        let network = layout.network_profile();
+        let active_path = xcr_console_wallet::active_wallet_path(&layout);
+        let wallets = discover_wallets(&layout.root, network, Some(&active_path));
+        let mut initial = DesktopSnapshot {
+            network,
+            network_name: layout.network_name(),
+            data_dir_display: layout.root.display().to_string(),
+            wallets,
+            ..DesktopSnapshot::default()
         };
-        controller.start_workers(egui_ctx, cmd_rx, initial_earning, initial_mainnet);
-        controller
-    }
-
-    fn start_workers(
-        &self,
-        egui_ctx: eframe::egui::Context,
-        cmd_rx: mpsc::Receiver<UserCommand>,
-        initial_earning: bool,
-        initial_mainnet: bool,
-    ) {
-        let app_dir = &self.app_dir;
-        let state = &self.state;
-        let unlocked_seed = &self.unlocked_seed;
-        let cmd_tx = &self.cmd_tx;
-        let testnet_port: Arc<Mutex<Option<u16>>> = Arc::new(Mutex::new(None));
-        let mainnet_port: Arc<Mutex<Option<u16>>> = Arc::new(Mutex::new(None));
-        let bot_proxy_seed: Arc<Mutex<Option<ZeroizingSeed>>> = Arc::new(Mutex::new(None));
-
-        // Probe cross-platform `wgpu` (`DX12` / `Metal` / `Vulkan`) hardware adapter asynchronously:
-        {
-            let state_g = Arc::clone(state);
-            let ctx_g = egui_ctx.clone();
-            thread::spawn(move || {
-                match WgpuZkProver::probe() {
-                    Some(prover) => {
-                        let name = prover.device_name().to_owned();
-                        register_gpu_zk_prover(Arc::new(prover));
-                        mutate_state(&state_g, |st| st.gpu_device_name = name);
-                    }
-                    None => {
-                        mutate_state(&state_g, |st| {
-                            st.gpu_device_name = String::from(
-                                "No graphics card found, so the processor proves alone",
-                            );
-                        });
-                    }
-                }
-                ctx_g.request_repaint();
-            });
+        if let Some(first) = initial.wallets.first() {
+            initial.active_wallet_id = Some(first.id.clone());
+            initial.active_wallet_path = Some(first.path.clone());
+            initial.active_wallet_label = first.label.clone();
+            initial.wallet_watch_only = first.kind == WalletKind::WatchOnly;
+            initial.security.wallet_kind = Some(first.kind);
         }
+        initial.recompute_transparency();
 
-        // The wallet's assets on other chains, on a thread of their own.
-        {
-            let ctx_x = egui_ctx.clone();
-            super::external::start(Arc::new(move || ctx_x.request_repaint()));
-        }
+        let snapshot = Arc::new(RwLock::new(initial));
+        let snapshot_bg = Arc::clone(&snapshot);
+        let (tx, rx) = mpsc::channel();
 
-        // Spawn command processor thread:
-        {
-            let app_dir_c = app_dir.clone();
-            let state_c = Arc::clone(state);
-            let seed_c = Arc::clone(unlocked_seed);
-            let bot_c = Arc::clone(&bot_proxy_seed);
-            let t_port_c = Arc::clone(&testnet_port);
-            let m_port_c = Arc::clone(&mainnet_port);
-            let ctx_c = egui_ctx.clone();
-            let done_c = Arc::clone(&self.worker_done);
+        let worker = thread::Builder::new()
+            .name("xcr-desktop-controller".to_owned())
+            .spawn(move || {
+                run_live_worker(layout, snapshot_bg, rx);
+            })
+            .ok();
 
-            let handle = thread::spawn(move || {
-                let _signal_done = SignalWorkerDone(done_c);
-                super::external::sync(&app_dir_c, &state_c, &seed_c);
-                // A wallet opened at start (one without a password) is shown to core as any
-                // unlock is.
-                super::dispatch::sync_guards(
-                    &app_dir_c, &state_c, &seed_c, &bot_c, &t_port_c, &m_port_c,
-                );
-                if initial_earning {
-                    let snap = read_state(&state_c);
-                    if let (Some(practice), Some(mainnet)) =
-                        (snap.practice_pubkey, snap.mainnet_pubkey)
-                    {
-                        ensure_node_running(&app_dir_c, false, practice, &t_port_c);
-                        if initial_mainnet {
-                            ensure_node_running(&app_dir_c, true, mainnet, &m_port_c);
-                        }
-                    }
-                }
-
-                while let Ok(cmd) = cmd_rx.recv() {
-                    if let Some(label) = busy_label_for(&cmd) {
-                        mutate_state(&state_c, |st| st.busy_label = Some(label.to_owned()));
-                        ctx_c.request_repaint();
-                    }
-                    let keep_going = handle_command(
-                        cmd, &app_dir_c, &state_c, &seed_c, &bot_c, &t_port_c, &m_port_c,
-                    );
-                    mutate_state(&state_c, |st| st.busy_label = None);
-                    ctx_c.request_repaint();
-                    if !keep_going {
-                        break;
-                    }
-                }
-            });
-            *lock_unpoisoned(&self.worker_handle) = Some(handle);
-        }
-
-        // Background cryptographically verified auto-update checker (5s after launch + every 30m):
-        {
-            let app_dir_u = app_dir.clone();
-            let state_u = Arc::clone(state);
-            let ctx_u = egui_ctx.clone();
-            thread::spawn(move || {
-                thread::sleep(Duration::from_secs(5));
-                loop {
-                    run_background_update_cycle(&app_dir_u, &state_u, false);
-                    ctx_u.request_repaint();
-                    thread::sleep(Duration::from_secs(1_800));
-                }
-            });
-        }
-
-        // Spawn 1.5s non-blocking telemetry & auto-stealth-sweep poller thread:
-        {
-            let app_dir_p = app_dir.clone();
-            let state_p = Arc::clone(state);
-            let seed_p = Arc::clone(unlocked_seed);
-            let bot_p = Arc::clone(&bot_proxy_seed);
-            let t_port_p = Arc::clone(&testnet_port);
-            let m_port_p = Arc::clone(&mainnet_port);
-            let ctx_p = egui_ctx;
-            let cmd_p = cmd_tx.clone();
-
-            thread::spawn(move || {
-                let mut tick = 0u64;
-                let mut rpc_pool = PollerRpcPool::default();
-                let mut sync_watch = wallet_route::SyncWatch::default();
-                let mut scanned_non_mine: HashSet<Address> = HashSet::new();
-                let mut last_scan_scope: Option<(Address, ActiveNetworkMode)> = None;
-                loop {
-                    thread::sleep(Duration::from_millis(1_500));
-                    tick = tick.wrapping_add(1);
-                    // About every ten minutes, a short list of nodes asks for introductions.
-                    if tick % 400 == 1 {
-                        wallet_route::introduce_if_short(read_state(&state_p).active_mode);
-                    }
-                    poll_network_and_wallet(
-                        tick,
-                        &app_dir_p,
-                        &state_p,
-                        &seed_p,
-                        &bot_p,
-                        &t_port_p,
-                        &m_port_p,
-                        &mut rpc_pool,
-                        &mut sync_watch,
-                        &mut scanned_non_mine,
-                        &mut last_scan_scope,
-                    );
-                    // The outbox: loaded for each wallet, and sent once the app is back online.
-                    super::outbox::tick(&state_p, &cmd_p);
-                    // Lightning locks: loaded for each wallet, and taken back past their time limit.
-                    super::lightning::tick(&state_p, &cmd_p);
-                    // Use this computer from your phone: the port, the code and the phone.
-                    if tick % 4 == 1 {
-                        super::home_node::refresh(&app_dir_p, &state_p);
-                    }
-                    ctx_p.request_repaint();
-                }
-            });
+        Self {
+            snapshot,
+            tx,
+            worker,
         }
     }
 
-    /// Sends [`UserCommand::ShutdownAll`] and waits (up to [`SHUTDOWN_JOIN_TIMEOUT`]) for the
-    /// command processor thread to flush embedded nodes via `ShutdownDaemon` and exit.
-    /// Idempotent: calling it from both `eframe::App::on_exit` and `Drop` joins at most once.
-    pub fn shutdown_and_join(&self) {
-        let Some(handle) = lock_unpoisoned(&self.worker_handle).take() else {
-            return;
-        };
-        let _ = self.cmd_tx.send(UserCommand::ShutdownAll);
-        let (lock, cvar) = &*self.worker_done;
-        let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
-        let mut done = lock_unpoisoned(lock);
-        while !*done {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            let (guard, timeout) = cvar
-                .wait_timeout(done, remaining)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            done = guard;
-            if timeout.timed_out() {
-                break;
-            }
+    /// Starts the production background controller using `Layout::from_env()`.
+    pub fn start_default() -> Self {
+        Self::start(Layout::from_env())
+    }
+
+    /// Starts an isolated in-memory preview controller backed by [`DesktopSnapshot::preview_sample`].
+    /// Performs ZERO disk or network I/O — ideal for deterministic headless UI rendering tests.
+    pub fn new_preview() -> Self {
+        let snapshot = Arc::new(RwLock::new(DesktopSnapshot::preview_sample()));
+        let snapshot_bg = Arc::clone(&snapshot);
+        let (tx, rx) = mpsc::channel();
+
+        let worker = thread::Builder::new()
+            .name("xcr-desktop-preview".to_owned())
+            .spawn(move || {
+                run_preview_worker(snapshot_bg, rx);
+            })
+            .ok();
+
+        Self {
+            snapshot,
+            tx,
+            worker,
         }
-        let finished = *done || handle.is_finished();
-        drop(done);
-        if finished {
+    }
+
+    /// Clones the latest UI snapshot without blocking on disk, RPC, or network operations.
+    pub fn snapshot(&self) -> DesktopSnapshot {
+        self.snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Enqueues a [`DesktopCommand`] for immediate asynchronous execution on the worker thread.
+    pub fn send(&self, cmd: DesktopCommand) -> Result<(), String> {
+        self.tx
+            .send(cmd)
+            .map_err(|_| "Desktop backend worker has stopped.".to_owned())
+    }
+
+    /// Requests clean shutdown (stopping any running local node/miner) and joins the worker.
+    pub fn shutdown(&mut self) {
+        let _ = self.tx.send(DesktopCommand::Shutdown);
+        if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
-    }
-
-    /// Signs an `xcrown1_` address ownership proof for `challenge`, or `None` while locked.
-    pub fn prove_ownership_if_unlocked(
-        &self,
-        challenge: &str,
-    ) -> Option<Result<String, xcr_sdk::OwnershipError>> {
-        let chain = read_state(&self.state).active_mode.chain_domain();
-        let guard = lock_unpoisoned(&self.unlocked_seed);
-        Some(xcr_sdk::prove_account_ownership(
-            &chain,
-            guard.as_ref()?.as_bytes(),
-            challenge,
-        ))
-    }
-
-    pub fn export_mnemonic_if_unlocked(&self) -> Option<(String, String)> {
-        let seed_bytes = {
-            let guard = lock_unpoisoned(&self.unlocked_seed);
-            // The recovery words are the master seed's: they restore the wallet on every network.
-            ZeroizingSeed::new(*guard.as_ref()?.master())
-        };
-        let addr = read_state(&self.state).short_address.clone();
-        let words = encode_mnemonic_24(seed_bytes.as_bytes());
-        let card = format!(
-            "=== CREDITS (XCR) 24-WORD RECOVERY BACKUP CARD ===\nWallet Address: {addr}\n\n{}\nKeep these 24 words strictly private and offline.\n",
-            format_backup_card_24(seed_bytes.as_bytes())
-        );
-        Some((words, card))
-    }
-
-    /// The same secret as the recovery words, as the 11 rows of a metal plate
-    /// (`xcr_sdk::format_century_backup_plate`), while unlocked. Never saved.
-    pub fn export_plate_if_unlocked(&self) -> Option<String> {
-        let guard = lock_unpoisoned(&self.unlocked_seed);
-        Some(xcr_sdk::format_century_backup_plate(
-            guard.as_ref()?.master(),
-        ))
-    }
-
-    /// Confirms that `password` opens `wallet.dat` to the currently unlocked wallet's master seed
-    /// (works for both the main wallet and a duress PIN decoy session without modifying disk).
-    pub fn verify_passphrase_if_unlocked(&self, password: &str) -> bool {
-        let current_master = {
-            let guard = lock_unpoisoned(&self.unlocked_seed);
-            let Some(seed) = guard.as_ref() else {
-                return false;
-            };
-            ZeroizingSeed::new(*seed.master())
-        };
-        let wallet_file = self.app_dir.join("wallet.dat");
-        let Ok(raw) = fs::read(&wallet_file) else {
-            return false;
-        };
-        if let Ok(opened) = xcr_sdk::open_any_wallet(&raw, Some(password)) {
-            return xcr_crypto::ct_eq_slice(opened.seed.as_bytes(), current_master.as_bytes());
-        }
-        false
     }
 }
 
 impl Drop for DesktopController {
     fn drop(&mut self) {
-        self.shutdown_and_join();
+        self.shutdown();
     }
 }
 
-/// Status text shown beside a spinner while a slow signing, proving, or network command runs.
-fn busy_label_for(cmd: &UserCommand) -> Option<&'static str> {
-    use UserCommand as C;
-    match cmd {
-        C::ShieldedPool(super::shielded_pool::ShieldedPoolCommand::Refresh) => {
-            Some("Scanning private pool…")
-        }
-        C::ShieldedPool(_) => Some("Signing and proving…"),
-        C::KeyRotation(super::key_rotation::KeyRotationCommand::Refresh) => {
-            Some("Checking key status…")
-        }
-        C::KeyRotation(_) => Some("Signing key rotation…"),
-        C::SendSimplePayment { .. }
-        | C::SendNativeCurrency { .. }
-        | C::ClaimHandle { .. }
-        | C::CreateDrop { .. }
-        | C::RedeemGiftOrHeldPayment { .. }
-        | C::VaultDeposit { .. }
-        | C::VaultQueueWithdraw { .. }
-        | C::VaultEmergencyUndo { .. }
-        | C::ExecuteBestPriceSwap { .. }
-        | C::PayConverting { .. }
-        | C::RunBundle { .. }
-        | C::PlaceLimitOrder { .. }
-        | C::CancelLimitOrder { .. }
-        | C::ModifyPoolLiquidity { .. }
-        | C::LaunchAssetAndOptionalPool { .. }
-        | C::LockCrossChainHtlc { .. }
-        | C::ClaimCrossChainHtlc { .. }
-        | C::RefundCrossChainHtlc { .. }
-        | C::ConfirmWalletMove
-        | C::Cancellable(_)
-        | C::Subscriptions(
-            super::subscriptions::SubscriptionsCommand::CreateMandate { .. }
-            | super::subscriptions::SubscriptionsCommand::PullMandate { .. }
-            | super::subscriptions::SubscriptionsCommand::UndoPull { .. }
-            | super::subscriptions::SubscriptionsCommand::CancelMandate { .. },
-        )
-        | C::Multisig(super::multisig::MultisigCommand::SignShare { .. })
-        | C::ColdSign(
-            super::cold_sign::ColdSignCommand::PrepareTransfer { .. }
-            | super::cold_sign::ColdSignCommand::SignOffline { .. }
-            | super::cold_sign::ColdSignCommand::BroadcastReply { .. },
-        ) => Some("Signing and proving…"),
-        _ => None,
-    }
+fn mutate_snapshot(lock: &Arc<RwLock<DesktopSnapshot>>, f: impl FnOnce(&mut DesktopSnapshot)) {
+    let mut guard = lock
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(&mut guard);
+    guard.last_updated_unix_secs = now_unix_secs();
+    guard.recompute_transparency();
 }
 
-fn bootstrap_wallet(
-    app_dir: &Path,
-    unlocked_seed: &Arc<Mutex<Option<UnlockedSeed>>>,
-) -> (SharedUiState, bool, bool) {
-    let wallet_file = app_dir.join("wallet.dat");
-    let settings_file = app_dir.join("settings.txt");
-    let pubkey_cache_file = app_dir.join("public_identity.hex");
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
-    // Load existing settings & wallet state on startup (before publishing shared Arc):
-    let mut initial_earning = false;
-    let mut initial_mainnet = true;
-    let mut init_st = UiSnapshot::default();
-    if let Ok(cfg_txt) = fs::read_to_string(&settings_file) {
-        apply_settings_text(&cfg_txt, &mut init_st);
+fn push_bounded(buf: &mut Vec<u64>, val: u64) {
+    if buf.len() >= SPARKLINE_HISTORY_CAP {
+        buf.remove(0);
     }
-    // The app's own lists of nodes, for when its node can't take wallet requests.
-    wallet_route::open_peer_books(app_dir);
-    load_vault_state_for_mode(app_dir, init_st.active_mode, &mut init_st.vault);
-    // Core keeps one network per process, mainnet unless told: tell it the saved one first.
-    xcr_wallet::set_cli_network(init_st.active_mode.network());
-    set_ponc_miner_threads(init_st.cpu_power_mode.thread_count());
-    set_gpu_zk_boost_enabled(init_st.gpu_boost_enabled);
-    if wallet_file.exists()
-        && let Ok(raw) = fs::read(&wallet_file)
-    {
-        init_st.initialized = true;
-        init_st.encrypted_on_disk = is_encrypted_wallet_bytes(&raw);
-        match open_wallet_bytes(&raw, None) {
-            Ok(seed) => {
-                let mode = init_st.active_mode;
-                // Register wallet path in xcr-wallet's active-account & handle-pin registries.
-                let _ = xcr_wallet::load_wallet_seed_with_role_zeroizing(
-                    &xcr_wallet::WalletFile::new(&wallet_file),
-                );
-                let derived =
-                    derive_identity_from_seed_for_wallet(seed.as_bytes(), mode, Some(&wallet_file));
-                let _ = fs::write(&pubkey_cache_file, &derived.pubkey_cache_hex);
-                init_st.seed_outdated = note_seed_check(
-                    app_dir,
-                    seed.as_bytes(),
-                    derived.mainnet_pubkey.to_address(),
-                );
-                let keys = ZeroizingSeed::new(*derived.keys_seed.as_bytes());
-                let acct_addr = derived.account_address;
-                apply_derived_identity(&mut init_st, derived);
-                let data_dir = crate::safety_tab::data_dir(app_dir);
-                super::history::load_activity_history_into_snapshot(
-                    &data_dir,
-                    acct_addr,
-                    mode,
-                    keys.as_bytes(),
-                    &mut init_st,
-                );
-                crate::safety_tab::begin_session(
-                    app_dir,
-                    &mut init_st,
-                    keys.as_bytes(),
-                    xcr_sdk::SlotRole::Alone,
-                );
-                init_st.daily_limit = crate::daily_limit_card::load_policy_for_session(
-                    app_dir,
-                    false,
-                    crate::kit::now_unix(),
-                );
-                // Load swap secrets and fiat escrows only after the wallet is unlocked.
-                init_st.atomic_swaps.local_secrets =
-                    super::swap_ops::load_scoped_swap_state(&data_dir, acct_addr, mode);
-                init_st.p2p_fiat.escrows = load_fiat_escrows(&data_dir);
-                *lock_unpoisoned(unlocked_seed) = Some(UnlockedSeed::new(seed, mode.network()));
+    buf.push(val);
+}
+
+fn set_banner(snap: &mut DesktopSnapshot, level: BannerLevel, title: &str, detail: impl Into<String>) {
+    snap.banner = Some(BannerNotice {
+        level,
+        title: title.to_owned(),
+        detail: sanitize_terminal_text(&detail.into()),
+    });
+}
+
+// ============================================================================================== //
+// Live Production Worker                                                                         //
+// ============================================================================================== //
+
+struct LiveWorkerState {
+    layout: Layout,
+    snapshot: Arc<RwLock<DesktopSnapshot>>,
+    node_mgr: NodeManager,
+    active_wallet: Option<ActiveWalletSession>,
+    watch_descriptor: Option<(PathBuf, WatchOnlyDescriptor)>,
+    address_book: AddressBookSession,
+    status_rx: Receiver<StatusFetchResult>,
+    status_tx: Sender<StatusFetchResult>,
+    status_in_flight: bool,
+    last_telemetry_at: Instant,
+    last_wallet_refresh_at: Instant,
+    last_status_fetch_at: Instant,
+}
+
+fn run_live_worker(
+    layout: Layout,
+    snapshot: Arc<RwLock<DesktopSnapshot>>,
+    rx: Receiver<DesktopCommand>,
+) {
+    let (status_tx, status_rx) = mpsc::channel();
+    let now = Instant::now();
+    let mut state = LiveWorkerState {
+        layout,
+        snapshot,
+        node_mgr: NodeManager::new(),
+        active_wallet: None,
+        watch_descriptor: None,
+        address_book: AddressBookSession::new_ephemeral_duress(),
+        status_rx,
+        status_tx,
+        status_in_flight: false,
+        last_telemetry_at: now - TELEMETRY_INTERVAL,
+        last_wallet_refresh_at: now - WALLET_BALANCE_INTERVAL,
+        last_status_fetch_at: now - STATUS_FEED_INTERVAL,
+    };
+
+    // Kick off initial non-blocking status & explorer fetch immediately.
+    state.trigger_status_fetch();
+
+    loop {
+        match rx.recv_timeout(WORKER_TICK) {
+            Ok(DesktopCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                state.node_mgr.stop_cleanly(&state.layout);
+                break;
             }
-            Err(_) => {
-                init_st.locked = true;
-                // Even while locked, restore the earning keys from `public_identity.hex` so
-                // background earning still works.
-                if let Some((practice, mainnet)) = read_identity_cache(&pubkey_cache_file) {
-                    apply_cached_identity(&mut init_st, practice, mainnet);
+            Ok(cmd) => {
+                state.handle_command(cmd);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+
+        // Drain any completed asynchronous status / explorer fetches.
+        state.drain_status_results();
+
+        // 1-second local telemetry & rolling sparkline tick.
+        if state.last_telemetry_at.elapsed() >= TELEMETRY_INTERVAL {
+            state.poll_node_and_telemetry(false);
+            state.last_telemetry_at = Instant::now();
+        }
+
+        // 5-second unlocked wallet passive balance & activity refresh.
+        if state.last_wallet_refresh_at.elapsed() >= WALLET_BALANCE_INTERVAL {
+            state.refresh_active_wallet_view();
+            state.last_wallet_refresh_at = Instant::now();
+        }
+
+        // 30-second public status & explorer refresh.
+        if state.last_status_fetch_at.elapsed() >= STATUS_FEED_INTERVAL {
+            state.trigger_status_fetch();
+        }
+    }
+}
+
+impl LiveWorkerState {
+    fn active_account_address(&self) -> Option<Address> {
+        if let Some(ref w) = self.active_wallet {
+            return Some(w.account_address);
+        }
+        self.watch_descriptor
+            .as_ref()
+            .map(|(_, d)| d.account_address)
+    }
+
+    fn trigger_status_fetch(&mut self) {
+        if self.status_in_flight {
+            return;
+        }
+        self.status_in_flight = true;
+        self.last_status_fetch_at = Instant::now();
+
+        let tx_status = self.status_tx.clone();
+        let _ = thread::Builder::new()
+            .name("xcr-status-fetch".to_owned())
+            .spawn(move || {
+                let status_res = status_client::fetch_network_status();
+                let _ = tx_status.send(StatusFetchResult::StatusFeed(Box::new(status_res)));
+                let explorer_res = status_client::fetch_explorer_summary();
+                let _ = tx_status.send(StatusFetchResult::Explorer(explorer_res));
+            });
+    }
+
+    fn drain_status_results(&mut self) {
+        while let Ok(ev) = self.status_rx.try_recv() {
+            match ev {
+                StatusFetchResult::StatusFeed(res) => {
+                    mutate_snapshot(&self.snapshot, |snap| {
+                        snap.status_feed = merge_load_state(*res, &snap.status_feed);
+                    });
+                }
+                StatusFetchResult::Explorer(res) => {
+                    self.status_in_flight = false;
+                    mutate_snapshot(&self.snapshot, |snap| {
+                        snap.explorer_summary = merge_load_state(res, &snap.explorer_summary);
+                    });
                 }
             }
         }
     }
-    if init_st.initialized && init_st.onboarding_done && init_st.earning_enabled {
-        initial_earning = true;
-        initial_mainnet = init_st.auto_mainnet_armed
-            || init_st.active_mode == ActiveNetworkMode::MainnetLiveOrStandby;
-    }
-    let state: SharedUiState = Arc::new(Mutex::new(Arc::new(init_st)));
 
-    (state, initial_earning, initial_mainnet)
+    fn poll_node_and_telemetry(&mut self, force_readiness: bool) {
+        let active_addr = self.active_account_address();
+        let poll = self
+            .node_mgr
+            .poll(&self.layout, active_addr.as_ref(), force_readiness);
+
+        mutate_snapshot(&self.snapshot, |snap| {
+            snap.node_run_mode = self.node_mgr.run_mode();
+            snap.node_running = poll.node_status.running;
+            snap.node_pid = poll.node_status.pid;
+            snap.node_rpc_addr = poll.node_status.rpc.map(|a| a.to_string());
+            snap.reward_routing = sanitize_terminal_text(&poll.node_status.reward_line);
+            snap.mining_active_now = poll.mining_active_now;
+            snap.cpu_preset = self.node_mgr.cpu_preset();
+            snap.miner_threads = poll.miner_threads;
+            snap.hashrate_hps = poll.hashrate_hps;
+            snap.epoch_weight = poll.epoch_weight;
+            snap.mining_schedule = self.node_mgr.schedule();
+
+            let tx_bps = poll
+                .local_telemetry
+                .as_ref()
+                .map_or(0, |t| t.flow.tx_bytes_per_sec);
+            let rx_bps = poll
+                .local_telemetry
+                .as_ref()
+                .map_or(0, |t| t.flow.rx_bytes_per_sec);
+            let peer_count = poll
+                .local_telemetry
+                .as_ref()
+                .map(|t| t.peers.len() as u64)
+                .or_else(|| poll.rpc_summary.as_ref().map(|r| r.connected_peers))
+                .unwrap_or(0);
+
+            push_bounded(&mut snap.tx_bps_history, tx_bps);
+            push_bounded(&mut snap.rx_bps_history, rx_bps);
+            push_bounded(&mut snap.peer_count_history, peer_count);
+
+            snap.local_telemetry = poll.local_telemetry;
+            snap.rpc_summary = poll.rpc_summary;
+            snap.fee_market = poll.fee_market;
+            snap.update_status = poll.update_status;
+            snap.readiness_checks = poll.readiness_checks;
+            snap.all_ready = poll.all_ready;
+            snap.logs = poll.logs;
+            snap.security.owner_only_verified = snap
+                .readiness_checks
+                .iter()
+                .find(|c| c.label == "Directory permissions")
+                .is_some_and(|c| c.ok);
+
+            if let Some(acc) = poll.account_balance {
+                snap.public_balance_bits = acc.public_bits;
+                if acc.shielded_bits > 0 {
+                    snap.shielded_balance_bits = acc.shielded_bits;
+                }
+                if acc.pending_stealth_bits > 0 {
+                    snap.pending_stealth_bits = acc.pending_stealth_bits;
+                }
+                snap.total_balance_bits = snap
+                    .public_balance_bits
+                    .saturating_add(snap.shielded_balance_bits)
+                    .saturating_add(snap.pending_stealth_bits);
+            }
+        });
+    }
+
+    fn refresh_wallets_catalog(&self, active_override: Option<&Path>) {
+        let network = self.layout.network_profile();
+        let active_path = active_override
+            .map(Path::to_path_buf)
+            .or_else(|| self.active_wallet.as_ref().map(|w| w.path.clone()))
+            .or_else(|| self.watch_descriptor.as_ref().map(|(p, _)| p.clone()))
+            .unwrap_or_else(|| xcr_console_wallet::active_wallet_path(&self.layout));
+        let wallets = discover_wallets(&self.layout.root, network, Some(&active_path));
+        mutate_snapshot(&self.snapshot, |snap| {
+            snap.network = network;
+            snap.network_name = self.layout.network_name();
+            snap.wallets = wallets;
+            if let Some(active) = snap.wallets.iter().find(|w| w.is_active) {
+                snap.active_wallet_id = Some(active.id.clone());
+                snap.active_wallet_path = Some(active.path.clone());
+                snap.active_wallet_label = active.label.clone();
+            }
+        });
+    }
+
+    fn refresh_active_wallet_view(&mut self) {
+        let Some(ref session) = self.active_wallet else {
+            return;
+        };
+        let role = session.role;
+        let master = ZeroizingSeed::new(*session.master_seed.as_bytes());
+        let recv = xcr_console_wallet::receive_address_with_seed(&self.layout, &master, role).ok();
+        let shielded_bits =
+            xcr_console_wallet::scan_shielded_pool_bits_with_seed(&self.layout, &master, role)
+                .unwrap_or(0);
+        let activity_lines =
+            xcr_console_wallet::recent_activity_lines_with_seed(&self.layout, &master, role, 40)
+                .unwrap_or_default();
+        let activity_count =
+            xcr_console_wallet::activity_history_count_with_seed(&self.layout, &master, role)
+                .unwrap_or(activity_lines.len() as u64);
+        let scheme_badge = xcr_console_wallet::active_account_scheme_badge(&self.layout, role);
+        let handle_badge = xcr_console_wallet::active_handle_badge_for_role(&self.layout, role);
+
+        let rows: Vec<ActivityRow> = activity_lines
+            .into_iter()
+            .map(|line| parse_activity_line(&line))
+            .collect();
+
+        mutate_snapshot(&self.snapshot, |snap| {
+            if let Some(r) = recv {
+                snap.receive_address = Some(r.address);
+                snap.shielded_address = r.shielded;
+                snap.stealth_short_code = r.short_code;
+                snap.handle_badge = r.handle.or(handle_badge);
+            } else {
+                snap.handle_badge = handle_badge;
+            }
+            snap.shielded_balance_bits = shielded_bits;
+            snap.total_balance_bits = snap
+                .public_balance_bits
+                .saturating_add(snap.shielded_balance_bits)
+                .saturating_add(snap.pending_stealth_bits);
+            snap.activity = rows;
+            snap.activity_count = activity_count;
+            snap.security.scheme_badge = scheme_badge;
+        });
+    }
+
+    fn handle_command(&mut self, cmd: DesktopCommand) {
+        match cmd {
+            DesktopCommand::SetSection(section) => {
+                mutate_snapshot(&self.snapshot, |s| s.section = section);
+            }
+            DesktopCommand::SetTheme(theme) => {
+                mutate_snapshot(&self.snapshot, |s| s.theme = theme);
+            }
+            DesktopCommand::SetWalletTab(tab) => {
+                mutate_snapshot(&self.snapshot, |s| s.wallet_tab = tab);
+            }
+            DesktopCommand::SetStatusSubTab(tab) => {
+                mutate_snapshot(&self.snapshot, |s| s.status_sub_tab = tab);
+            }
+            DesktopCommand::DismissBanner => {
+                mutate_snapshot(&self.snapshot, |s| s.banner = None);
+            }
+            DesktopCommand::DismissRecoveryWords => {
+                mutate_snapshot(&self.snapshot, |s| s.recent_recovery_words = None);
+            }
+            DesktopCommand::RefreshWallets => {
+                self.refresh_wallets_catalog(None);
+            }
+            DesktopCommand::SelectWallet { path } => {
+                self.select_wallet_path(&path);
+            }
+            DesktopCommand::UnlockWallet { path, passphrase } => {
+                self.unlock_wallet(&path, passphrase);
+            }
+            DesktopCommand::OpenWatchOnly { path } => {
+                self.open_watch_only(&path);
+            }
+            DesktopCommand::LockWallet => {
+                self.lock_wallet();
+            }
+            DesktopCommand::CreateWallet {
+                name,
+                handle,
+                passphrase,
+            } => {
+                self.create_wallet(&name, handle.as_deref(), passphrase);
+            }
+            DesktopCommand::RecoverWallet {
+                name,
+                recovery_words,
+                passphrase,
+            } => {
+                self.recover_wallet(&name, recovery_words, passphrase);
+            }
+            DesktopCommand::ImportWatchOnlyUri { name, uri } => {
+                self.import_watch_only(&name, &uri);
+            }
+            DesktopCommand::RefreshWalletData => {
+                self.refresh_active_wallet_view();
+                self.poll_node_and_telemetry(false);
+            }
+            DesktopCommand::CheckSendRecipient { recipient } => {
+                let warn = self.address_book.book.detect_lookalike(&recipient);
+                mutate_snapshot(&self.snapshot, |s| s.lookalike_warning = warn);
+            }
+            DesktopCommand::SendPayment {
+                recipient,
+                amount_xcr,
+                memo,
+                allow_public,
+                confirm_lookalike_override,
+                passphrase,
+            } => {
+                self.send_payment(
+                    &recipient,
+                    &amount_xcr,
+                    &memo,
+                    allow_public,
+                    confirm_lookalike_override,
+                    passphrase,
+                );
+            }
+            DesktopCommand::SelectContact(id) => {
+                mutate_snapshot(&self.snapshot, |s| s.selected_contact_id = id);
+            }
+            DesktopCommand::UpsertContact(entry) => {
+                self.address_book.book.upsert(entry);
+                self.persist_address_book();
+            }
+            DesktopCommand::DeleteContact(id) => {
+                if self.address_book.book.delete(&id) {
+                    self.persist_address_book();
+                }
+            }
+            DesktopCommand::MarkContactVerified {
+                contact_id,
+                address,
+            } => {
+                if self.address_book.book.mark_verified(&contact_id, &address) {
+                    self.persist_address_book();
+                }
+            }
+            DesktopCommand::ExportAddressBookJson { target_path } => {
+                let json = self.address_book.book.to_canonical_json();
+                match xcr_secrets::write_owner_only_file(&target_path, json.as_bytes()) {
+                    Ok(()) => mutate_snapshot(&self.snapshot, |s| {
+                        set_banner(
+                            s,
+                            BannerLevel::Success,
+                            "Address Book Exported",
+                            format!("Saved locally to {}", target_path.display()),
+                        );
+                    }),
+                    Err(e) => mutate_snapshot(&self.snapshot, |s| {
+                        set_banner(
+                            s,
+                            BannerLevel::Error,
+                            "Export Failed",
+                            format!("Could not export local address book: {e}"),
+                        );
+                    }),
+                }
+            }
+            DesktopCommand::SetNodeRunMode(mode) => {
+                match self.node_mgr.set_run_mode(mode, &self.layout, true) {
+                    Ok(()) => {
+                        let label = mode.label();
+                        mutate_snapshot(&self.snapshot, |s| {
+                            s.node_run_mode = mode;
+                            set_banner(
+                                s,
+                                BannerLevel::Info,
+                                "Node Mode Updated",
+                                format!("Local node mode set to {label}."),
+                            );
+                        });
+                        self.poll_node_and_telemetry(false);
+                    }
+                    Err(err) => mutate_snapshot(&self.snapshot, |s| {
+                        set_banner(s, BannerLevel::Error, "Node Error", err);
+                    }),
+                }
+            }
+            DesktopCommand::ToggleMiningOnly => {
+                match self.node_mgr.toggle_mining_only(&self.layout, true) {
+                    Ok(next) => {
+                        mutate_snapshot(&self.snapshot, |s| {
+                            s.node_run_mode = next;
+                            set_banner(
+                                s,
+                                BannerLevel::Info,
+                                "Mining Toggled",
+                                format!("Node mode is now {}.", next.label()),
+                            );
+                        });
+                        self.poll_node_and_telemetry(false);
+                    }
+                    Err(err) => mutate_snapshot(&self.snapshot, |s| {
+                        set_banner(s, BannerLevel::Error, "Mining Toggle Failed", err);
+                    }),
+                }
+            }
+            DesktopCommand::SetCpuPreset(preset) => {
+                self.node_mgr.set_cpu_preset(preset);
+                mutate_snapshot(&self.snapshot, |s| {
+                    s.cpu_preset = preset;
+                    s.miner_threads = preset.thread_count();
+                });
+            }
+            DesktopCommand::SetMiningSchedule(sched) => {
+                self.node_mgr.set_mining_schedule(sched);
+                mutate_snapshot(&self.snapshot, |s| {
+                    s.mining_schedule = sched;
+                });
+            }
+            DesktopCommand::SetNetwork(net) => match self.layout.set_network_name(&net) {
+                Ok(()) => {
+                    self.refresh_wallets_catalog(None);
+                    self.poll_node_and_telemetry(true);
+                    mutate_snapshot(&self.snapshot, |s| {
+                        set_banner(
+                            s,
+                            BannerLevel::Info,
+                            "Network Changed",
+                            format!("Active network switched to {}.", self.layout.network_name()),
+                        );
+                    });
+                }
+                Err(err) => mutate_snapshot(&self.snapshot, |s| {
+                    set_banner(s, BannerLevel::Error, "Network Error", err);
+                }),
+            },
+            DesktopCommand::RefreshReadiness => {
+                self.poll_node_and_telemetry(true);
+            }
+            DesktopCommand::TriggerNodeUpdateCheck => {
+                let exe = std::env::current_exe().ok();
+                let report = xcr_console_node::trigger_node_update_at(&self.layout, exe.as_deref());
+                let level = if report.ok {
+                    BannerLevel::Success
+                } else {
+                    BannerLevel::Warning
+                };
+                mutate_snapshot(&self.snapshot, |s| {
+                    set_banner(s, level, &report.title, report.lines.join(" · "));
+                });
+            }
+            DesktopCommand::RefreshStatusFeed => {
+                self.trigger_status_fetch();
+            }
+            DesktopCommand::Shutdown => {}
+        }
+    }
+
+    fn select_wallet_path(&mut self, path: &Path) {
+        if let Some(slug) = infer_profile_slug_from_path(&self.layout, path) {
+            let _ = xcr_console_wallet::switch_wallet_profile(&self.layout, &slug);
+        }
+        let is_watch = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".watch"));
+        if is_watch {
+            self.open_watch_only(path);
+        } else {
+            self.active_wallet = None;
+            self.watch_descriptor = None;
+            self.address_book = AddressBookSession::new_ephemeral_duress();
+            mutate_snapshot(&self.snapshot, |s| {
+                s.wallet_unlocked = false;
+                s.wallet_watch_only = false;
+                s.duress_active = false;
+                s.active_wallet_path = Some(path.to_path_buf());
+                s.contacts.clear();
+                s.activity.clear();
+                s.receive_address = None;
+                s.shielded_address = None;
+                s.stealth_short_code = None;
+            });
+            self.refresh_wallets_catalog(Some(path));
+        }
+    }
+
+    fn unlock_wallet(&mut self, path: &Path, passphrase: xcr_secrets::ZeroizingPassphrase) {
+        // Switching/unlocking wallets NEVER interrupts background mining!
+        if let Some(slug) = infer_profile_slug_from_path(&self.layout, path) {
+            let _ = xcr_console_wallet::switch_wallet_profile(&self.layout, &slug);
+        }
+        let network = self.layout.network_profile();
+        let svc = WalletSessionService::new(path, network);
+        match svc.unlock(&passphrase) {
+            Ok(session) => {
+                let role = session.role();
+                let is_decoy = role.is_decoy();
+                let master = ZeroizingSeed::new(*session.master_seed());
+                let acct = session.account_address();
+                let payable = xcr_crypto::format_payable_address(&acct);
+
+                if is_decoy {
+                    self.node_mgr.enter_duress_isolation();
+                } else if self.node_mgr.is_duress_isolated() {
+                    self.node_mgr.exit_duress_isolation();
+                }
+
+                let ab_session =
+                    AddressBookSession::open_for_wallet(path, master.as_bytes(), is_decoy)
+                        .unwrap_or_else(|_| AddressBookSession::new_ephemeral_duress());
+                let contacts = ab_session.book.entries.clone();
+                self.address_book = ab_session;
+                self.watch_descriptor = None;
+                self.active_wallet = Some(ActiveWalletSession {
+                    path: path.to_path_buf(),
+                    master_seed: master,
+                    role,
+                    account_address: acct,
+                });
+
+                let duress_configured = role == SlotRole::Guarded;
+
+                mutate_snapshot(&self.snapshot, |s| {
+                    s.wallet_unlocked = true;
+                    s.wallet_watch_only = false;
+                    s.duress_active = is_decoy;
+                    s.active_wallet_path = Some(path.to_path_buf());
+                    s.receive_address = Some(payable);
+                    s.contacts = contacts;
+                    s.selected_contact_id = s.contacts.first().map(|c| c.id.clone());
+                    s.security = SecuritySummary {
+                        wallet_kind: Some(WalletKind::Encrypted),
+                        scheme_badge: xcr_console_wallet::active_account_scheme_badge(
+                            &self.layout,
+                            role,
+                        ),
+                        duress_configured,
+                        duress_active: is_decoy,
+                        watch_only: false,
+                        backup_verified: false,
+                        daily_limit_label: "Standard".to_owned(),
+                        guardian_summary: "Active".to_owned(),
+                        owner_only_verified: s.security.owner_only_verified,
+                    };
+                    set_banner(
+                        s,
+                        BannerLevel::Success,
+                        "Wallet Unlocked",
+                        "Session active in memory; background node & miner undisturbed.",
+                    );
+                });
+                self.refresh_wallets_catalog(Some(path));
+                self.refresh_active_wallet_view();
+                self.poll_node_and_telemetry(false);
+            }
+            Err(err) => {
+                mutate_snapshot(&self.snapshot, |s| {
+                    set_banner(s, BannerLevel::Error, "Unlock Failed", err);
+                });
+            }
+        }
+    }
+
+    fn open_watch_only(&mut self, path: &Path) {
+        if self.node_mgr.is_duress_isolated() {
+            self.node_mgr.exit_duress_isolation();
+        }
+        match xcr_sdk::watch_only::WatchOnlyDescriptor::load_watch_file(path) {
+            Ok(sdk_desc) => {
+                let desc = WatchOnlyDescriptor::from(sdk_desc);
+                let payable = xcr_crypto::format_payable_address(&desc.account_address);
+                let short_code = Some(desc.stealth_view_key.meta_address().short_code());
+                let handle = desc.display_handle();
+                self.active_wallet = None;
+                self.watch_descriptor = Some((path.to_path_buf(), desc));
+                self.address_book = AddressBookSession::new_ephemeral_duress();
+                mutate_snapshot(&self.snapshot, |s| {
+                    s.wallet_unlocked = true;
+                    s.wallet_watch_only = true;
+                    s.duress_active = false;
+                    s.active_wallet_path = Some(path.to_path_buf());
+                    s.receive_address = Some(payable);
+                    s.shielded_address = None;
+                    s.stealth_short_code = short_code;
+                    s.handle_badge = handle;
+                    s.contacts.clear();
+                    s.security.wallet_kind = Some(WalletKind::WatchOnly);
+                    s.security.watch_only = true;
+                    s.security.duress_active = false;
+                    set_banner(
+                        s,
+                        BannerLevel::Info,
+                        "Watch-Only Wallet Opened",
+                        "Cold treasury audit mode active (zero spending keys loaded).",
+                    );
+                });
+                self.refresh_wallets_catalog(Some(path));
+                self.poll_node_and_telemetry(false);
+            }
+            Err(err) => mutate_snapshot(&self.snapshot, |s| {
+                set_banner(
+                    s,
+                    BannerLevel::Error,
+                    "Watch-Only Load Failed",
+                    format!("Could not open watch-only descriptor: {err}"),
+                );
+            }),
+        }
+    }
+
+    fn lock_wallet(&mut self) {
+        if self.node_mgr.is_duress_isolated() {
+            self.node_mgr.exit_duress_isolation();
+        }
+        self.active_wallet = None;
+        self.watch_descriptor = None;
+        self.address_book = AddressBookSession::new_ephemeral_duress();
+        mutate_snapshot(&self.snapshot, |s| {
+            s.wallet_unlocked = false;
+            s.wallet_watch_only = false;
+            s.duress_active = false;
+            s.recent_recovery_words = None;
+            s.contacts.clear();
+            s.selected_contact_id = None;
+            s.activity.clear();
+            s.lookalike_warning = None;
+            set_banner(
+                s,
+                BannerLevel::Info,
+                "Wallet Locked",
+                "Keys wiped from memory. Background node & miner continue unaffected.",
+            );
+        });
+    }
+
+    fn create_wallet(
+        &mut self,
+        name: &str,
+        handle: Option<&str>,
+        passphrase: xcr_secrets::ZeroizingPassphrase,
+    ) {
+        let desired = handle
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let slug = slugify_wallet_name(name);
+                (slug != "default").then_some(name)
+            });
+
+        let res = if desired.is_some() {
+            xcr_console_wallet::create_profile_wallet(
+                &self.layout,
+                desired,
+                passphrase.as_str(),
+                false,
+            )
+        } else {
+            xcr_console_wallet::create_wallet(&self.layout, passphrase.as_str(), false)
+        };
+
+        match res {
+            Ok(new_wallet) => {
+                let words: Vec<String> = new_wallet
+                    .words
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect();
+                let active_path = xcr_console_wallet::active_wallet_path(&self.layout);
+                self.unlock_wallet(&active_path, passphrase);
+                mutate_snapshot(&self.snapshot, |s| {
+                    s.recent_recovery_words = Some(words);
+                    set_banner(
+                        s,
+                        BannerLevel::Success,
+                        "Wallet Created",
+                        "Write down your 24 recovery words on paper; never copy them to the clipboard.",
+                    );
+                });
+            }
+            Err(err) => mutate_snapshot(&self.snapshot, |s| {
+                set_banner(s, BannerLevel::Error, "Wallet Creation Failed", err);
+            }),
+        }
+    }
+
+    fn recover_wallet(
+        &mut self,
+        name: &str,
+        recovery_words: xcr_secrets::ZeroizingPassphrase,
+        passphrase: xcr_secrets::ZeroizingPassphrase,
+    ) {
+        let slug = slugify_wallet_name(name);
+        if slug != "default" {
+            let _ = xcr_console_wallet::switch_wallet_profile(&self.layout, &slug);
+        }
+        match xcr_console_wallet::restore_wallet(
+            &self.layout,
+            recovery_words.as_str(),
+            passphrase.as_str(),
+            false,
+        ) {
+            Ok(_) => {
+                let active_path = xcr_console_wallet::active_wallet_path(&self.layout);
+                self.unlock_wallet(&active_path, passphrase);
+                mutate_snapshot(&self.snapshot, |s| {
+                    set_banner(
+                        s,
+                        BannerLevel::Success,
+                        "Wallet Restored",
+                        "Recovered from 24-word phrase and sealed locally.",
+                    );
+                });
+            }
+            Err(err) => mutate_snapshot(&self.snapshot, |s| {
+                set_banner(s, BannerLevel::Error, "Recovery Failed", err);
+            }),
+        }
+    }
+
+    fn import_watch_only(&mut self, name: &str, uri: &str) {
+        let slug = slugify_wallet_name(name);
+        match xcr_console_wallet::import_watch_only_profile(&self.layout, &slug, uri) {
+            Ok(_) => {
+                let watch_path = if slug == "default" {
+                    self.layout.root.join("wallet.xcr.watch")
+                } else {
+                    self.layout
+                        .wallets_dir()
+                        .join(format!("{slug}.wallet.watch"))
+                };
+                self.open_watch_only(&watch_path);
+            }
+            Err(err) => mutate_snapshot(&self.snapshot, |s| {
+                set_banner(s, BannerLevel::Error, "Watch-Only Import Failed", err);
+            }),
+        }
+    }
+
+    fn send_payment(
+        &mut self,
+        recipient: &str,
+        amount_xcr: &str,
+        memo: &str,
+        allow_public: bool,
+        confirm_lookalike_override: bool,
+        passphrase: xcr_secrets::ZeroizingPassphrase,
+    ) {
+        if let Some(warn) = self.address_book.book.detect_lookalike(recipient)
+            && !confirm_lookalike_override
+        {
+            let detail = format!(
+                "Warning: target looks like saved contact '{}' ({}). {}",
+                warn.matched_contact_name, warn.matched_address, warn.reason
+            );
+            mutate_snapshot(&self.snapshot, |s| {
+                s.lookalike_warning = Some(warn);
+                set_banner(
+                    s,
+                    BannerLevel::Warning,
+                    "Possible Address-Poisoning Lookalike",
+                    detail,
+                );
+            });
+            return;
+        }
+
+        match xcr_console_wallet::send_payment_with_choice(
+            &self.layout,
+            &passphrase,
+            recipient,
+            amount_xcr,
+            memo,
+            allow_public,
+        ) {
+            Ok(msg) => {
+                mutate_snapshot(&self.snapshot, |s| {
+                    s.lookalike_warning = None;
+                    set_banner(s, BannerLevel::Success, "Payment Sent", msg);
+                });
+                self.refresh_active_wallet_view();
+            }
+            Err(err) => mutate_snapshot(&self.snapshot, |s| {
+                set_banner(s, BannerLevel::Error, "Payment Failed", err);
+            }),
+        }
+    }
+
+    fn persist_address_book(&mut self) {
+        let contacts = self.address_book.book.entries.clone();
+        if let Some(ref w) = self.active_wallet
+            && let Err(err) = self.address_book.save(w.master_seed.as_bytes())
+        {
+            mutate_snapshot(&self.snapshot, |s| {
+                set_banner(s, BannerLevel::Error, "Address Book Save Error", err);
+            });
+            return;
+        }
+        mutate_snapshot(&self.snapshot, |s| {
+            s.contacts = contacts;
+        });
+    }
+}
+
+// ============================================================================================== //
+// Isolated Preview Worker (Zero Disk / Zero Network Side Effects)                                //
+// ============================================================================================== //
+
+fn run_preview_worker(snapshot: Arc<RwLock<DesktopSnapshot>>, rx: Receiver<DesktopCommand>) {
+    let mut book = AddressBook {
+        version: 1,
+        entries: snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contacts
+            .clone(),
+    };
+
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            DesktopCommand::Shutdown => break,
+            DesktopCommand::SetSection(section) => {
+                mutate_snapshot(&snapshot, |s| s.section = section);
+            }
+            DesktopCommand::SetTheme(theme) => {
+                mutate_snapshot(&snapshot, |s| s.theme = theme);
+            }
+            DesktopCommand::SetWalletTab(tab) => {
+                mutate_snapshot(&snapshot, |s| s.wallet_tab = tab);
+            }
+            DesktopCommand::SetStatusSubTab(tab) => {
+                mutate_snapshot(&snapshot, |s| s.status_sub_tab = tab);
+            }
+            DesktopCommand::DismissBanner => {
+                mutate_snapshot(&snapshot, |s| s.banner = None);
+            }
+            DesktopCommand::DismissRecoveryWords => {
+                mutate_snapshot(&snapshot, |s| s.recent_recovery_words = None);
+            }
+            DesktopCommand::SelectContact(id) => {
+                mutate_snapshot(&snapshot, |s| s.selected_contact_id = id);
+            }
+            DesktopCommand::UpsertContact(entry) => {
+                book.upsert(entry);
+                let entries = book.entries.clone();
+                mutate_snapshot(&snapshot, |s| s.contacts = entries);
+            }
+            DesktopCommand::DeleteContact(id) => {
+                if book.delete(&id) {
+                    let entries = book.entries.clone();
+                    mutate_snapshot(&snapshot, |s| s.contacts = entries);
+                }
+            }
+            DesktopCommand::MarkContactVerified {
+                contact_id,
+                address,
+            } => {
+                if book.mark_verified(&contact_id, &address) {
+                    let entries = book.entries.clone();
+                    mutate_snapshot(&snapshot, |s| s.contacts = entries);
+                }
+            }
+            DesktopCommand::CheckSendRecipient { recipient } => {
+                let warn = book.detect_lookalike(&recipient);
+                mutate_snapshot(&snapshot, |s| s.lookalike_warning = warn);
+            }
+            DesktopCommand::SetNodeRunMode(mode) => {
+                mutate_snapshot(&snapshot, |s| {
+                    s.node_run_mode = mode;
+                    s.node_running = mode.keeps_node_running();
+                    s.mining_active_now = mode == NodeRunMode::MineAndValidate;
+                });
+            }
+            DesktopCommand::ToggleMiningOnly => {
+                mutate_snapshot(&snapshot, |s| {
+                    let next = NodeManager::next_mode_for_mining_toggle(s.node_run_mode);
+                    s.node_run_mode = next;
+                    s.node_running = next.keeps_node_running();
+                    s.mining_active_now = next == NodeRunMode::MineAndValidate;
+                });
+            }
+            DesktopCommand::SetCpuPreset(preset) => {
+                mutate_snapshot(&snapshot, |s| {
+                    s.cpu_preset = preset;
+                    s.miner_threads = preset.thread_count();
+                });
+            }
+            DesktopCommand::SetMiningSchedule(sched) => {
+                mutate_snapshot(&snapshot, |s| s.mining_schedule = sched);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn merge_load_state<T: Clone>(
+    res: Result<T, String>,
+    prev: &LoadState<T>,
+) -> LoadState<T> {
+    match res {
+        Ok(fresh) => LoadState::Ready(fresh),
+        Err(message) => LoadState::Error {
+            message,
+            cached: prev.data().cloned(),
+        },
+    }
+}
+
+fn infer_profile_slug_from_path(layout: &Layout, path: &Path) -> Option<String> {
+    let file_name = path.file_name()?.to_str()?;
+    if path.parent() == Some(layout.root.as_path())
+        && matches!(file_name, "wallet.xcr" | "wallet.xcr.watch")
+    {
+        return Some("default".to_owned());
+    }
+    if path.parent() == Some(layout.wallets_dir().as_path()) {
+        let stem = file_name
+            .strip_suffix(".wallet.watch")
+            .or_else(|| file_name.strip_suffix(".wallet"))?;
+        return Some(slugify_wallet_name(stem));
+    }
+    None
+}
+
+fn parse_activity_line(raw: &str) -> ActivityRow {
+    let clean = sanitize_terminal_text(raw);
+    let direction = if clean.contains('+') {
+        "Received"
+    } else if clean.contains('-') {
+        "Sent"
+    } else {
+        "Event"
+    }
+    .to_owned();
+    let privacy_badge = if clean.to_ascii_lowercase().contains("stealth") {
+        "Stealth ML-KEM"
+    } else if clean.to_ascii_lowercase().contains("shield") {
+        "Shielded PQ"
+    } else {
+        "Account"
+    }
+    .to_owned();
+    ActivityRow {
+        timestamp: String::new(),
+        direction,
+        amount_display: clean.clone(),
+        counterparty: String::new(),
+        memo: String::new(),
+        privacy_badge,
+        reference: clean,
+    }
 }
 
 #[cfg(test)]
-mod shutdown_tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
+mod tests {
     use super::*;
+    use crate::domain::state::{AppSection, ThemeMode};
 
     #[test]
-    fn shutdown_and_join_waits_for_worker_and_is_idempotent() {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<UserCommand>();
-        let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
-        let done_c = Arc::clone(&worker_done);
-        let saw_shutdown = Arc::new(AtomicBool::new(false));
-        let saw_c = Arc::clone(&saw_shutdown);
+    fn preview_controller_handles_navigation_contacts_and_miner_toggles_without_io() {
+        let mut ctrl = DesktopController::new_preview();
+        let initial = ctrl.snapshot();
+        assert!(initial.preview_mode);
+        assert_eq!(initial.section, AppSection::Wallet);
+        assert_eq!(initial.node_run_mode, NodeRunMode::MineAndValidate);
 
-        let handle = thread::spawn(move || {
-            let _signal_done = SignalWorkerDone(done_c);
-            while let Ok(cmd) = cmd_rx.recv() {
-                if matches!(cmd, UserCommand::ShutdownAll) {
-                    // Simulate node WAL flush before exiting.
-                    thread::sleep(Duration::from_millis(40));
-                    saw_c.store(true, Ordering::SeqCst);
-                    break;
-                }
+        ctrl.send(DesktopCommand::SetSection(AppSection::LocalMesh))
+            .expect("send section");
+        ctrl.send(DesktopCommand::SetTheme(ThemeMode::Light))
+            .expect("send theme");
+        ctrl.send(DesktopCommand::ToggleMiningOnly)
+            .expect("send toggle");
+
+        // Wait briefly for the preview worker to apply queued commands.
+        let mut updated = ctrl.snapshot();
+        for _ in 0..40 {
+            if updated.section == AppSection::LocalMesh
+                && updated.theme == ThemeMode::Light
+                && updated.node_run_mode == NodeRunMode::ValidateOnly
+            {
+                break;
             }
-        });
+            thread::sleep(Duration::from_millis(10));
+            updated = ctrl.snapshot();
+        }
 
-        let ctrl = DesktopController {
-            app_dir: PathBuf::new(),
-            state: Arc::new(Mutex::new(Arc::new(UiSnapshot::default()))),
-            cmd_tx,
-            unlocked_seed: Arc::new(Mutex::new(None)),
-            worker_handle: Mutex::new(Some(handle)),
-            worker_done,
-        };
+        assert_eq!(updated.section, AppSection::LocalMesh);
+        assert_eq!(updated.theme, ThemeMode::Light);
+        assert_eq!(updated.node_run_mode, NodeRunMode::ValidateOnly);
+        assert!(updated.node_running);
+        assert!(!updated.mining_active_now);
 
-        ctrl.shutdown_and_join();
-        assert!(
-            saw_shutdown.load(Ordering::SeqCst),
-            "shutdown_and_join must wait for worker ShutdownAll completion"
-        );
-        // Second call (and subsequent Drop) must be a clean no-op.
-        ctrl.shutdown_and_join();
-        drop(ctrl);
+        ctrl.shutdown();
     }
 }

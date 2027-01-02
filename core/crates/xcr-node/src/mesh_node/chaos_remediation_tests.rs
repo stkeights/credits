@@ -110,6 +110,7 @@ fn make_established_peer(
         since: last_heard,
         outbound,
         v4_inbound_flight4_pending: false,
+        telemetry: PeerTelemetryState::default(),
     }
 }
 
@@ -1350,6 +1351,7 @@ fn c2_c5_restarted_peer_receives_hello_reply_immediately_after_rehandshake() {
             since: now,
             outbound: true,
             v4_inbound_flight4_pending: false,
+            telemetry: PeerTelemetryState::default(),
         },
     ));
 
@@ -1376,6 +1378,7 @@ fn c2_c5_restarted_peer_receives_hello_reply_immediately_after_rehandshake() {
             since: now2,
             outbound: false,
             v4_inbound_flight4_pending: false,
+            telemetry: PeerTelemetryState::default(),
         },
     ));
     assert!(node_b.admit_established_session(
@@ -1395,6 +1398,7 @@ fn c2_c5_restarted_peer_receives_hello_reply_immediately_after_rehandshake() {
             since: now2,
             outbound: true,
             v4_inbound_flight4_pending: false,
+            telemetry: PeerTelemetryState::default(),
         },
     ));
 

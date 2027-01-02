@@ -1159,6 +1159,7 @@ fn quorum_vote_request_clamps_ttl_dedups_by_tx_id_and_rejects_malformed() {
             since: now,
             outbound: true,
             v4_inbound_flight4_pending: false,
+            telemetry: PeerTelemetryState::default(),
         },
     );
     node_b.peers.sessions.insert(
@@ -1178,6 +1179,7 @@ fn quorum_vote_request_clamps_ttl_dedups_by_tx_id_and_rejects_malformed() {
             since: now,
             outbound: false,
             v4_inbound_flight4_pending: false,
+            telemetry: PeerTelemetryState::default(),
         },
     );
     node_a.peers.endpoint.mark_peer_authenticated(addr_b);

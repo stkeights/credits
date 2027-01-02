@@ -134,6 +134,8 @@ jobs:
 
       - name: Gate 2 — Protocol workspace tests & no_std purity
         shell: bash
+        env:
+          CARGO_PROFILE_TEST_OPT_LEVEL: "2"
         run: |
           set -euo pipefail
           cargo check --manifest-path core/protocol/Cargo.toml --offline --locked \

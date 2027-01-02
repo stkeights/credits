@@ -89,6 +89,8 @@ pub(super) struct EstablishedPeer {
     /// packet loss from poisoning `hello_backoff` for 10 minutes even after the 15 s
     /// `v4_responder_auth_cache` TTL expires.
     pub(super) v4_inbound_flight4_pending: bool,
+    /// Read-only per-peer traffic counters and EWMA RTT telemetry state.
+    pub(super) telemetry: PeerTelemetryState,
 }
 
 /// How long a new session may go without the peer's `Hello`. Until it arrives nothing else the
@@ -474,10 +476,18 @@ pub(super) fn send_encrypted(
     peer_addr: SocketAddr,
     msg: &P2pMessage,
 ) -> io::Result<()> {
+    let now = Instant::now();
     if let Some(peer) = sessions.get_mut(&peer_addr)
-        && let Ok(sealed) = peer.session.seal(&msg.encode(), Instant::now())
+        && let Ok(sealed) = peer.session.seal(&msg.encode(), now)
     {
         endpoint.send_1rtt_raw(peer_addr, ChannelTag::P2pEncryptedMesh, &sealed)?;
+        peer.telemetry.record_tx(
+            sealed.len() as u64,
+            local_telemetry::classify_p2p_message(msg),
+        );
+        if matches!(msg, P2pMessage::DiscoverPing { .. }) {
+            peer.telemetry.last_ping_sent_at = Some(now);
+        }
     }
     Ok(())
 }

@@ -597,6 +597,7 @@ impl NodeState {
             self.gossip_peers()?;
             self.reconcile_and_retry()?;
             self.tend_contract_ops();
+            self.maybe_publish_local_telemetry(self.peers.last_maintenance);
             if let Some(new_exe) = self.drive_self_update()? {
                 return Ok(Some(new_exe));
             }

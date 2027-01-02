@@ -185,6 +185,12 @@ pub(super) struct PeerFabric {
     /// Rotating peer cursor for `GetRecursiveCheckpoint` queries across greeted sessions
     /// (`RC-CORE-2-01`).
     pub(super) recursive_checkpoint_peer_cursor: usize,
+    /// Read-only monotonic flow accumulator and byte-rate state for local node telemetry.
+    pub(super) telemetry_flow: super::local_telemetry::LocalFlowTracker,
+    /// Timestamp of the last published [`super::local_telemetry::LocalNodeTelemetrySnapshot`].
+    pub(super) last_telemetry_publish: Option<Instant>,
+    /// Whether this node instance has published a telemetry snapshot into the process registry.
+    pub(super) telemetry_published: bool,
 }
 
 impl PeerFabric {

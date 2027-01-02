@@ -217,6 +217,18 @@ impl RelayBook {
         }
     }
 
+    /// Number of distinct verified relays active in this epoch's relay book.
+    pub(super) fn active_relay_count(&self) -> usize {
+        self.latest_root_by_relay
+            .len()
+            .max(self.relay_share_keys.len())
+    }
+
+    /// Whether `addr` has verified relay activity in this epoch's relay book.
+    pub(super) fn is_known_relay(&self, addr: &Address) -> bool {
+        self.latest_root_by_relay.contains_key(addr) || self.relay_share_keys.contains_key(addr)
+    }
+
     /// Resets epoch-scoped relay state when advancing to `new_epoch`, retaining `peer_reward_addrs`
     /// and recent `seal_bundles` (for peers catching up to the previous seal).
     pub(super) fn reset_for_epoch(&mut self, new_epoch: EpochId) {

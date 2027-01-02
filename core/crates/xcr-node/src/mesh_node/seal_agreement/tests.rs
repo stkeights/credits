@@ -1511,6 +1511,7 @@ fn drive_proven_behind_catch_up_falls_back_to_sync_after_patience() {
             since: now,
             outbound: true,
             v4_inbound_flight4_pending: false,
+            telemetry: PeerTelemetryState::default(),
         },
     );
 
@@ -2268,6 +2269,7 @@ fn synthetic_greeted_peer(seed: u8, addr: Address, now: Instant) -> EstablishedP
         hello_sent_at: now,
         last_hello_sent: Some(now),
         v4_inbound_flight4_pending: false,
+        telemetry: PeerTelemetryState::default(),
     }
 }
 

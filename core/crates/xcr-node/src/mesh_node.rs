@@ -136,6 +136,11 @@ mod dandelion_relay;
 mod durability_engine;
 mod fast_path_coordinator;
 mod fast_path_gossip;
+mod local_telemetry;
+pub use local_telemetry::{
+    FlowCountersSnapshot, LocalNodeTelemetrySnapshot, NatSummary, PeerTelemetryEntry,
+    current_local_node_telemetry,
+};
 mod operational_pins;
 mod payment_guards;
 mod payment_verify;
@@ -185,6 +190,7 @@ use gossip_outbox::*;
 pub use gpu_prover::*;
 pub(in crate::mesh_node) use identity::load_or_create_node_identity;
 use identity::*;
+use local_telemetry::PeerTelemetryState;
 use operational_pins::MainnetOperationalPins;
 use payment_guards::check_reserves;
 use payment_verify::*;
@@ -1066,6 +1072,9 @@ impl NodeState {
 impl Drop for NodeState {
     fn drop(&mut self) {
         self.consensus.btc_poll_stop.store(true, Ordering::Relaxed);
+        if self.peers.telemetry_published {
+            local_telemetry::clear_local_node_telemetry(self.config.cfg.network);
+        }
         if self.peers.admin_endpoint.is_some() {
             let _ = fs::remove_file(self.config.cfg.data_dir.join(ADMIN_PORT_FILE));
         }
