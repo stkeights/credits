@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Application state, non-blocking 16 MiB background telemetry & action dispatch (`[S5-H2]`,
 //! `[S5-H5]`), OS graceful shutdown (`[S5-C5]`), zeroizing secret input buffers, single-unlock
 //! session caching, `DashboardExtras` (`SLH-DSA-256s` / Stateless Guardian / Auto-Cutover),

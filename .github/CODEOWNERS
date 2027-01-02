@@ -1,6 +1,8 @@
 # Require repository owner approval for all changes, with explicit coverage on
-# frozen protocol pins, workspace manifests, claim guards, and release workflows.
+# folded protocol crates, proposals, workspace manifests, claim guards, and release workflows.
 * @stkeights
+/core/protocol/ @stkeights
+/docs/proposals/ @stkeights
 **/Cargo.toml @stkeights
 **/Cargo.lock @stkeights
 core/crates/xcr-claims/tests/workspace.rs @stkeights

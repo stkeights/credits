@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Programmatic zero-dependency Credits (`∀`) desktop & tray icon rasterizer.
 
 /// Renders a crisp, anti-aliased straight-alpha `RGBA8` (`4 * size * size` bytes) Credits `∀`

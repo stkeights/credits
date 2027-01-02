@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Credits
 
 //! Strict HTTP/1.1 request/response framing, `Transfer-Encoding: chunked` streaming responses,

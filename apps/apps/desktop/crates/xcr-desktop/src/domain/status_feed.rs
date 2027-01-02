@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Zero-dependency pure-Rust JSON value parser and typed decoders for:
 //! - `https://xcr-credits.net/status/summary.json` (`NetworkStatusFeed`)
 //! - `https://live.xcr-credits.net/api/explorer` (`ExplorerNetworkSummary`)

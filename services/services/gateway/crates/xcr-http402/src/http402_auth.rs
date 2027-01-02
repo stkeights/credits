@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Credits
 
 //! Stateless-MAC `HTTP 402 Payment Required` challenges and single-use anti-replay verification

@@ -9,16 +9,16 @@ repository.workspace = true
 description = "Crash-safe append-only Write-Ahead Log (WAL), torn-write recovery, and state Merkle store."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-codec = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-contracts = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-primitives = { workspace = true }
+xcr-crypto = { workspace = true }
+xcr-codec = { workspace = true }
+xcr-contracts = { workspace = true }
 xcr-durable-fs = { path = "../xcr-durable-fs" }
 xcr-secrets = { path = "../xcr-secrets" }
-xcr-state = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-state = { workspace = true }
 
 [dev-dependencies]
-xcr-state = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e", features = ["samples"] }
+xcr-state = { workspace = true, features = ["samples"] }
 
 [lints]
 workspace = true

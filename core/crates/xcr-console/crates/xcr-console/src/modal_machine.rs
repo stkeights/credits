@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Pure zero-I/O modal keystroke state machine (`ModalMachine`).
 //!
 //! Separates deterministic modal input editing, validation, secret clearing, and state

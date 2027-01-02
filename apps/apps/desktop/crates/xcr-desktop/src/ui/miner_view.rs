@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Miner & Local Node view: 3-state mode switcher (`Off` / `Validate Only` / `Mine & Validate`),
 //! CPU presets, daily local-time MiningSchedule, 6-point readiness diagnostics, and filterable
 //! `node.log` tail viewer.

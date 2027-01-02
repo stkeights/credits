@@ -56,4 +56,4 @@ slither CreditAtomicSwap.sol \
 
 ## Licence
 
-Licensed under **Apache-2.0**. See [`LICENSE`](LICENSE) and [`LICENSING.md`](LICENSING.md).
+Licensed under **AGPL-3.0-only**. See [`LICENSE`](LICENSE) and [`LICENSING.md`](LICENSING.md).

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-only
 
 # Supply-chain rules for Credits Desktop, checked in CI by
 # `cargo deny check advisories bans licenses sources` (.github/workflows/ci.yml) against the
@@ -44,6 +44,7 @@ confidence-threshold = 0.8
 # Permissive open-source licences audited in the Credits Desktop dependency graph.
 allow = [
     "0BSD",
+    "AGPL-3.0-only",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",

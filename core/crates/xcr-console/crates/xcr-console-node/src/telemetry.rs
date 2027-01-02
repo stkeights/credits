@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Background telemetry & sanitized `node.log` polling (`fetch_snapshot`) and rolling sparkline history.
 
 use std::collections::BTreeMap;

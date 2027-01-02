@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Non-blocking background backend controller, local node/miner lifecycle manager,
 //! and strictly allowlisted HTTPS status/explorer feed client.
 

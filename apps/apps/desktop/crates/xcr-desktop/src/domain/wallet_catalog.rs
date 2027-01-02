@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Multi-location wallet discovery across `Credits Local` (`wallet.xcr`, `wallet.xcr.watch`,
 //! `*.watch`, `wallets/*.wallet`, `wallets/*.wallet.watch`, `wallet.dat`), legacy Desktop
 //! Roaming (`%APPDATA%/Credits`), Home (`~/.credits`), and local node/miner wallets

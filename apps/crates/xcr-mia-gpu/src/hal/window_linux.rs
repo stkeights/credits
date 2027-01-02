@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! 100% safe (`#[forbid(unsafe_code)]`), zero-dependency Linux desktop window, system tray,
 //! single-instance activation, and clipboard HAL:
 //! - Pure-Rust X11 wire client over `/tmp/.X11-unix/X<n>` (or TCP fallback) with `~/.Xauthority`

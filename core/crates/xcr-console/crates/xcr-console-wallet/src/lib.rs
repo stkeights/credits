@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Encrypted `wallet.xcr` & multi-profile wallet creation, 24-word / `RS(44,36)` recovery &
 //! dry-run backup proof, compact `xcrsid1_...` stealth short codes, `@handle.xcr` auto-claim,
 //! encrypted activity feed, `node.wallet` sweep, and miner reward-key binding.

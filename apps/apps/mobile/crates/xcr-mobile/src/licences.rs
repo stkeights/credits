@@ -9,7 +9,7 @@
 // :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
 // :=========--------###---------------------###--------=========:                                //
 // :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
-// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=========--------#####-----------------#####--------=========:  AGPL-3.0-only                 //
 // :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
 // :---------======###############################======---------:                                //
 // :---------======###############################======---------:  ----------------------------- //
@@ -45,8 +45,8 @@ use std::sync::OnceLock;
 /// Default source URL when running shared `xcr-mobile` unit tests standalone.
 pub const SOURCE_URL: &str = "https://github.com/stkeights/credits";
 
-/// The project's Apache-2.0 licence text (see `LICENSE` and `LICENSING.md`).
-pub const APP_STORE_LICENCE: &str = include_str!("../assets/APACHE-2.0.txt");
+/// The project's AGPL-3.0-only licence text with Section 7 Additional Permission (see `LICENSE` and `LICENSING.md`).
+pub const APP_STORE_LICENCE: &str = include_str!("../assets/AGPL-3.0.txt");
 
 const BUNDLED: &str = include_str!("../assets/licences.txt");
 
@@ -661,7 +661,8 @@ mod tests {
                 asset.name
             );
         }
-        assert!(APP_STORE_LICENCE.contains("Apache License"));
+        assert!(APP_STORE_LICENCE.contains("GNU AFFERO GENERAL PUBLIC LICENSE"));
+        assert!(APP_STORE_LICENCE.contains("Additional Permission under GNU AGPL version 3 section 7"));
         assert!(APP_STORE_LICENCE.contains("Sam Keightley"));
     }
 }

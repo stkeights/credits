@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Domain models, multi-wallet catalog, strictly-local encrypted address book,
 //! live status feed parser, honest transparency audit, and UI snapshot state.
 

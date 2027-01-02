@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Zero-dependency native Win32 desktop window, `StretchDIBits` top-down 32bpp presenter,
 //! `dwmapi.dll` dark titlebar, DPI awareness, `Shell_NotifyIconW` Hidden Icons system tray,
 //! single-instance activation, and Win32 UTF-16 clipboard backend.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Multi-Wallet Vaults & Discovery view (`wallet.xcr`, `*.watch`, `wallets/*.wallet`,
 //! `wallets/*.wallet.watch`, and legacy `wallet.dat`).
 

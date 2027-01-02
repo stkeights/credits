@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Programmatic zero-dependency Credits (`∀`) desktop & system-tray icon rasterizer.
 //!
 //! Renders an anti-aliased rounded-square brand badge with the Credits `∀` mark and a live

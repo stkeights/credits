@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-only
 """Adds deprecated-name re-exports beside every `pub use` that re-exports a renamed item, so old
 paths such as `xcr_types::ENDURANCE_EPOCH_DRIP_DIVISOR` keep resolving for one release."""
 from __future__ import annotations

@@ -64,4 +64,4 @@ xcr-web-wallet --wallet-http 127.0.0.1:8080 --open
 
 ## Licence
 
-Licensed under **Apache-2.0**. See [`LICENSE`](LICENSE), [`LICENSING.md`](LICENSING.md), and [`TRADEMARK.md`](TRADEMARK.md).
+Licensed under **AGPL-3.0-only**. See [`LICENSE`](LICENSE), [`LICENSING.md`](LICENSING.md), and [`TRADEMARK.md`](TRADEMARK.md).

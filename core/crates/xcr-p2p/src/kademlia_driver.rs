@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Credits (XCR) Contributors
 
 //! Iterative Kademlia `FIND_NODE` / `LookupPeerEndpoint` state machine (`alpha = 3`, `K = 20`)

@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Zero-dependency Apache-2.0 retained/immediate SoA UI engine, embedded TrueType typography, and anti-aliased vector canvas for Credits Desktop (clean-room port of Interlinked mia-ui)."
+description = "Zero-dependency AGPL-3.0-only retained/immediate SoA UI engine, embedded TrueType typography, and anti-aliased vector canvas for Credits Desktop (clean-room port of Interlinked mia-ui)."
 
 [dependencies]
 xcr-mia-gpu = { path = "../xcr-mia-gpu" }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Watch-only & cold-treasury audit mode (`IFR-19`): canonical `xcrwatch1:` descriptor codec
 //! delegated to [`xcr_sdk::watch_only`] (Boundary Audit P2.6), zero-seed `<wallet>.watch`
 //! (`XCRWCH01`) profile sidecars, live `Account` + `StealthUtxo` treasury auditing with decrypted

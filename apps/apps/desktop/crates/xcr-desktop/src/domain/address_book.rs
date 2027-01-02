@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Strictly local, wallet-encrypted Address Book (`XCR.APP.ADDRESS_BOOK.V1`).
 //!
 //! RADICAL PRIVACY INVARIANT:

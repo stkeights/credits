@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Ratatui-inspired immediate-mode widgets (`Widget`, `StatefulWidget`, `Block`, `Tabs`,
 //! `Paragraph`, `List`, `Table`, `Gauge`, `Sparkline`, `Clear`) rendered directly onto [`Canvas`].
 

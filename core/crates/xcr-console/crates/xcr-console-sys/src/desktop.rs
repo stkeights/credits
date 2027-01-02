@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Native zero-dependency Desktop Application Container & System Tray host for Credits Console.
 //!
 //! - **Windows (`desktop::win`):** Native Win32 DPI-aware window (`CreateWindowExW` + dark title

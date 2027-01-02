@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Application chrome: left navigation rail (`236px`), top header bar (`56px`),
 //! active wallet pill, local node status pill, and dismissible notification toast strip.
 

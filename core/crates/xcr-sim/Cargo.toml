@@ -9,23 +9,23 @@ repository.workspace = true
 description = "Deterministic long-horizon simulations of the Credits (XCR) economic and permanent rules over 1,000 years and more (docs/TESTING.md Â§5)."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-ponc = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-consensus = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-primitives = { workspace = true }
+xcr-ponc = { workspace = true }
+xcr-consensus = { workspace = true }
 
 [dev-dependencies]
-xcr-contracts = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-epoch-kernel = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-contracts = { workspace = true }
+xcr-crypto = { workspace = true }
+xcr-epoch-kernel = { workspace = true }
 xcr-p2p = { path = "../xcr-p2p" }
 xcr-secrets = { path = "../xcr-secrets" }
 xcr-self-update = { path = "../xcr-self-update" }
-xcr-stark = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-stark-circuits = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-state = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-state-transition = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-stark = { workspace = true }
+xcr-stark-circuits = { workspace = true }
+xcr-state = { workspace = true }
+xcr-state-transition = { workspace = true }
 xcr-wal-store = { path = "../xcr-wal-store" }
-xcr-wire-protocol = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-wire-protocol = { workspace = true }
 
 [lints]
 workspace = true

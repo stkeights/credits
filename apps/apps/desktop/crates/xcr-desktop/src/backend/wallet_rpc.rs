@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Live Wallet RPC router and 4-bucket balance fetcher (Public Account, Savings Vault,
 //! Shielded Pool, and Stealth outputs).
 //!

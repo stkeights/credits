@@ -74,4 +74,4 @@ xcr-explorer --testnet --snapshot ./explorer-status.json
 
 ## Licence
 
-Licensed under **Apache-2.0**. See [`LICENSE`](LICENSE), [`LICENSING.md`](LICENSING.md), and [`TRADEMARK.md`](TRADEMARK.md).
+Licensed under **AGPL-3.0-only**. See [`LICENSE`](LICENSE), [`LICENSING.md`](LICENSING.md), and [`TRADEMARK.md`](TRADEMARK.md).

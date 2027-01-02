@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
-//! Zero-dependency Apache-2.0 software framebuffer RHI, OS windowing, system tray,
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Zero-dependency AGPL-3.0-only software framebuffer RHI, OS windowing, system tray,
 //! and clipboard HAL for Credits Desktop (`xcr-mia-gpu`).
 
 #[forbid(unsafe_code)]

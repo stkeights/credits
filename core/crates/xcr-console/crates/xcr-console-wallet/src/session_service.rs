@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Cohesive `WalletSessionService` facade over [`xcr_wallet::WalletVault`] and
 //! [`xcr_wallet::WalletSession`] providing explicit [`NetworkProfile`] scoping, type-enforced
 //! duress (`SlotRole::Decoy`) sidecar isolation, automatic rotated `SLH-DSA-256s` account

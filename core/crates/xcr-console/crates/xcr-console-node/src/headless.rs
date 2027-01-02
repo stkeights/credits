@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Headless server (`peer` / `daemon` / `genesis-status`), P2P Canary self-update hooks,
 //! and out-of-process Linux OpenCL `gpu-worker` bridge.
 //!

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Zero-write in-memory backup verification (`verify_backup_dry_run`) for 24-word recovery phrases,
 //! numbered recovery cards, and `RS(44, 36)` Century Backup plates / URIs.
 

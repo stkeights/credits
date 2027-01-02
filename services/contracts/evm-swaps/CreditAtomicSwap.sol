@@ -9,7 +9,7 @@
 // :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
 // :=========--------###---------------------###--------=========:                                //
 // :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier       //
-// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=========--------#####-----------------#####--------=========:  AGPL-3.0-only                 //
 // :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
 // :---------======###############################======---------:                                //
 // :---------======###############################======---------:  ----------------------------- //
@@ -36,7 +36,7 @@
 // spells the identifier without its colon on purpose: solc reads every
 // "SPDX-License-Identifier" followed by a colon anywhere outside the code, and refuses to compile
 // a file with two of them, or with one whose value is not a licence name.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 // POST-LAUNCH CHANGE IMPACT: [CUSTODY-STORAGE-FROZEN] (once deployed)
 // Currently unaudited and undeployed; once deployed on EVM chains, the SHA-256 HTLC preimage

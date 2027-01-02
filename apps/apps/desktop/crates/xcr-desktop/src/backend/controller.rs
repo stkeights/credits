@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Non-blocking desktop backend controller owning the background worker thread,
 //! `Arc<RwLock<DesktopSnapshot>>`, multi-wallet session cache, local encrypted Address Book,
 //! node/miner manager, and asynchronous live status/explorer polling.

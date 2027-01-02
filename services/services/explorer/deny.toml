@@ -9,7 +9,7 @@
 ## :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           ##
 ## :=========--------###---------------------###--------=========:                                ##
 ## :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      ##
-## :=========--------#####-----------------#####--------=========:  Apache-2.0                    ##
+## :=========--------#####-----------------#####--------=========:  AGPL-3.0-only                 ##
 ## :=================#####=================#####=================:  Copyright (c) 2026 Credits    ##
 ## :---------======###############################======---------:                                ##
 ## :---------======###############################======---------:  ----------------------------- ##
@@ -38,7 +38,7 @@
 # Like core, the explorer uses no third-party crates: its only dependencies are first-party
 # workspace crates and stkeights/credits-protocol pinned in Cargo.toml. These rules make
 # that a CI check instead of a release-day grep: a crate from any registry, or from a Git
-# repository outside stkeights, fails it, and so does any crate not under Apache-2.0.
+# repository outside stkeights, fails it, and so does any crate not under AGPL-3.0-only.
 
 [graph]
 # Every platform the explorer is built for, so a platform-only dependency can't slip past.
@@ -58,8 +58,8 @@ ignore = []
 
 [licenses]
 version = 2
-# The explorer and every xcr-core crate are the project's own, under Apache-2.0.
-allow = ["Apache-2.0"]
+# The explorer and every xcr-core crate are the project's own, under AGPL-3.0-only.
+allow = ["AGPL-3.0-only"]
 confidence-threshold = 0.93
 private = { ignore = false }
 

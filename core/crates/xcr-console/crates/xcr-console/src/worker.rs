@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Non-blocking 16 MiB background worker threads (`[S5-H2]`, `[S5-H5]`, `[S5-C5]`):
 //! - `StopSignal`: `Arc<AtomicBool>` + `Condvar` cooperative cancellation that wakes sleeping
 //!   workers in `< 1ms` (eliminating the 150-second exit hang).

@@ -13,12 +13,12 @@ name = "xcr-testnet-node"
 path = "src/bin/xcr-testnet-node.rs"
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-consensus = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-contracts = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-wire-protocol = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-state = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-primitives = { workspace = true }
+xcr-crypto = { workspace = true }
+xcr-consensus = { workspace = true }
+xcr-contracts = { workspace = true }
+xcr-wire-protocol = { workspace = true }
+xcr-state = { workspace = true }
 xcr-gpu-sys = { path = "../xcr-gpu-sys" }
 xcr-net-socket = { path = "../xcr-net-socket" }
 xcr-node = { path = "../xcr-node" }
@@ -29,9 +29,9 @@ xcr-secrets = { path = "../xcr-secrets" }
 xcr-wallet = { path = "../xcr-wallet" }
 
 [dev-dependencies]
-xcr-epoch-kernel = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-ponc = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-state-transition = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-epoch-kernel = { workspace = true }
+xcr-ponc = { workspace = true }
+xcr-state-transition = { workspace = true }
 xcr-wal-store = { path = "../xcr-wal-store" }
 
 

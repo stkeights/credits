@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Cached radial sky backdrop + sub-row smooth 60-FPS `∀` & mathematical glyph rain (`theme.js`).
 
 use crate::canvas::{Canvas, Cell};

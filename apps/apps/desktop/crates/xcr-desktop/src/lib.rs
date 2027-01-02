@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Zero-dependency native Credits (XCR) Desktop application library.
 //!
 //! Exposes the domain models, strictly-local encrypted Address Book, live public status

@@ -9,7 +9,7 @@
 // :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
 // :=========--------###---------------------###--------=========:                                //
 // :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
-// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=========--------#####-----------------#####--------=========:  AGPL-3.0-only                 //
 // :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
 // :---------======###############################======---------:                                //
 // :---------======###############################======---------:  ----------------------------- //
@@ -41,7 +41,7 @@
 //! Proof of Innocence for shielded-pool payments is `xcr_stark_circuits::association_set_proof`, which the
 //! wallet library (`xcr-wallet`, `pq_wallet`) attaches and verifies.
 //!
-//! **Licence:** `Apache-2.0`. Brand and ticker marks remain governed by `TRADEMARK.md`.
+//! **Licence:** `AGPL-3.0-only` (with Section 7 Additional Permission in `LICENSE`). Brand and ticker marks remain governed by `TRADEMARK.md`.
 //! See `LICENSE`, `LICENSING.md`, and `TRADEMARK.md` at the repository root.
 
 pub mod address_check;

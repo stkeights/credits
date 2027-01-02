@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Wallet tab dashboard layout: balance hero gradient, stat tiles, Wallet & Network cards,
 //! and live balance/pulse sparkline.
 

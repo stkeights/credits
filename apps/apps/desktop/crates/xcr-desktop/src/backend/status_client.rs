@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Zero-dependency, strictly allowlisted HTTPS client for fetching Credits' public
 //! network status summary (`https://xcr-credits.net/status/summary.json`) and
 //! public explorer metrics (`https://live.xcr-credits.net/api/explorer`).

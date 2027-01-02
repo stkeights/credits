@@ -9,7 +9,7 @@
 // :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
 // :=========--------###---------------------###--------=========:                                //
 // :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
-// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=========--------#####-----------------#####--------=========:  AGPL-3.0-only                 //
 // :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
 // :---------======###############################======---------:                                //
 // :---------======###############################======---------:  ----------------------------- //
@@ -32,14 +32,13 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Verifies workspace licensing invariants for `Apache-2.0` + `TRADEMARK.md`.
+//! Verifies workspace licensing invariants for `AGPL-3.0-only` (with Section 7 Additional Permission) + `TRADEMARK.md`.
 //!
 //! Every `cargo test` checks from the live Cargo dependency graph and root policy files that:
-//! - every crate in this workspace declares `Apache-2.0` (`license.workspace = true`);
-//! - every third-party runtime dependency (if any are ever added) has a licence compatible with
-//!   shipping under `Apache-2.0` and in mobile app stores; and
-//! - `LICENSE`, `LICENSING.md`, and `TRADEMARK.md` are present, consistent with `Apache-2.0`,
-//!   and free of stale `AGPL` references.
+//! - every crate in this workspace declares `AGPL-3.0-only` (`license.workspace = true`);
+//! - every third-party runtime dependency (if any are ever added) has a permissive licence
+//!   compatible with shipping under the Section 7 Additional Permission and in mobile app stores; and
+//! - `LICENSE`, `LICENSING.md`, and `TRADEMARK.md` are present and consistent with `AGPL-3.0-only`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::collections::BTreeSet;
@@ -67,7 +66,7 @@ const PERMISSIVE: &[&str] = &[
     "Ubuntu-font-1.0",
 ];
 
-const OUR_LICENCE: &str = "Apache-2.0";
+const OUR_LICENCE: &str = "AGPL-3.0-only";
 
 const WORKSPACE_ROOT_CRATES: &[&str] = &[
     "xcr-cli",
@@ -198,7 +197,7 @@ fn permissive_reads_spdx_choices() {
 }
 
 #[test]
-fn workspace_crates_and_policy_docs_are_apache_2_0() {
+fn workspace_crates_and_policy_docs_are_agpl_3_0() {
     let ws = graph(WORKSPACE_ROOT_CRATES);
     check_set("workspace crates", &ws);
     assert_eq!(
@@ -211,12 +210,13 @@ fn workspace_crates_and_policy_docs_are_apache_2_0() {
     let repo_root = root();
     assert!(
         !repo_root.join("LICENSE-APACHE").exists(),
-        "duplicate LICENSE-APACHE should not exist when LICENSE is Apache-2.0"
+        "stale LICENSE-APACHE must not exist when LICENSE is AGPL-3.0-only"
     );
 
     let license = std::fs::read_to_string(repo_root.join("LICENSE")).expect("read LICENSE");
-    assert!(license.contains("Apache License"));
-    assert!(license.contains("Version 2.0, January 2004"));
+    assert!(license.contains("GNU AFFERO GENERAL PUBLIC LICENSE"));
+    assert!(license.contains("Version 3, 19 November 2007"));
+    assert!(license.contains("Additional Permission under GNU AGPL version 3 section 7"));
 
     for doc_name in [
         "LICENSING.md",
@@ -227,12 +227,8 @@ fn workspace_crates_and_policy_docs_are_apache_2_0() {
         let content = std::fs::read_to_string(repo_root.join(doc_name))
             .unwrap_or_else(|e| panic!("read {doc_name}: {e}"));
         assert!(
-            content.contains("Apache-2.0"),
-            "{doc_name} must reference Apache-2.0"
-        );
-        assert!(
-            !content.contains("AGPL"),
-            "{doc_name} still contains a stale AGPL reference"
+            content.contains("AGPL-3.0"),
+            "{doc_name} must reference AGPL-3.0"
         );
     }
 }

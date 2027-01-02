@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The recovery phrase is shown to be written down and never put on the clipboard: any program
 //! on the computer can read the clipboard, and clipboard managers and sync services may keep it.
 

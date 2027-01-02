@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Zero-dependency WebAssembly (`wasm32-unknown-unknown`) FFI wrapper around [`core`].
 //!
 //! All cryptographic operations live inside `#![forbid(unsafe_code)]` [`core`]; this file

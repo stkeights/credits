@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Complete immutable UI snapshot and command types shared between the background
 //! controller (`crate::backend`) and the native `xcr-mia-ui` renderer (`crate::ui`).
 

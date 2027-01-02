@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Launch-Night pre-flight readiness checks (`check_readiness`) for a local Credits node.
 
 use std::fmt::Write as _;

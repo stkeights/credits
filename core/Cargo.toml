@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["fuzz"]
+exclude = ["fuzz", "protocol"]
 members = [
     "crates/xcr-net-socket",
     "crates/xcr-p2p",
@@ -60,7 +60,7 @@ default-members = [
 version = "0.5.13"
 edition = "2024"
 rust-version = "1.100.0"
-license = "Apache-2.0"
+license = "AGPL-3.0-only"
 repository = "https://github.com/stkeights/credits"
 # Never published to crates.io: other repositories take these crates from git, by commit.
 publish = false
@@ -92,14 +92,24 @@ xcr-console-node = { path = "crates/xcr-console/crates/xcr-console-node" }
 xcr-console-wallet = { path = "crates/xcr-console/crates/xcr-console-wallet" }
 xcr-console-ui = { path = "crates/xcr-console/crates/xcr-console-ui" }
 
-# Pinned xcr-protocol rules-layer crates.
-xcr-primitives = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-consensus = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-contracts = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-state = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-stark-circuits = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-wire-protocol = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+# Folded xcr-protocol rules-layer crates (isolated sub-workspace core/protocol/).
+xcr-primitives = { path = "protocol/crates/primitives/xcr-primitives" }
+xcr-codec = { path = "protocol/crates/messages/xcr-codec" }
+xcr-wire-protocol = { path = "protocol/crates/messages/xcr-wire-protocol" }
+xcr-csprng = { path = "protocol/crates/sys/xcr-csprng" }
+xcr-crypto = { path = "protocol/crates/crypto/xcr-crypto" }
+xcr-bulletproofs = { path = "protocol/crates/proofs/xcr-bulletproofs" }
+xcr-stark = { path = "protocol/crates/proofs/xcr-stark" }
+xcr-stark-circuits = { path = "protocol/crates/proofs/xcr-stark-circuits" }
+xcr-ponc = { path = "protocol/crates/consensus/xcr-ponc" }
+xcr-consensus = { path = "protocol/crates/consensus/xcr-consensus" }
+xcr-epoch-kernel = { path = "protocol/crates/consensus/xcr-epoch-kernel" }
+xcr-state = { path = "protocol/crates/ledger/xcr-state" }
+xcr-contracts = { path = "protocol/crates/contracts/xcr-contracts" }
+xcr-state-transition = { path = "protocol/crates/contracts/xcr-state-transition" }
+
+[profile.dev]
+split-debuginfo = "unpacked"
 
 # Optimize finite-field, Curve25519, and Bulletproof IPA math in dev/test builds.
 [profile.dev.package.xcr-crypto]

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Non-blocking dashboard shortcut dispatch, cursor navigation, and async 16 MiB worker
 //! action queueing (`[S5-H2]`, `[S5-H5]`, `[S5-E5]`, `[S5-C4]`).
 

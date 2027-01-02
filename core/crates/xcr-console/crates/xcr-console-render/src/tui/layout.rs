@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Ratatui-inspired constraint layout solver (`Direction`, `Constraint`, `Margin`, `Layout`)
 //! in pure `#![forbid(unsafe_code)]` zero-dependency Rust.
 

@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
-//! Zero-dependency Apache-2.0 immediate-over-retained SoA UI engine, pure-Rust embedded TrueType
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Zero-dependency AGPL-3.0-only immediate-over-retained SoA UI engine, pure-Rust embedded TrueType
 //! typography (`CreditsInter` + `JetBrainsMono`), Flexbox layout solver, SDF anti-aliased
 //! software rasterizer, and 2D vector telemetry canvas for Credits Desktop.
 

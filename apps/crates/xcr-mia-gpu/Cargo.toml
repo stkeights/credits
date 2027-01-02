@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Zero-dependency Apache-2.0 native framebuffer RHI, OS windowing, system tray, and clipboard HAL for Credits Desktop (clean-room port of Interlinked mia-gpu)."
+description = "Zero-dependency AGPL-3.0-only native framebuffer RHI, OS windowing, system tray, and clipboard HAL for Credits Desktop (clean-room port of Interlinked mia-gpu)."
 
 [dependencies]
 

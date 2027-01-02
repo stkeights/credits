@@ -69,4 +69,4 @@ They send that line back. It is the authentication key that goes into the releas
 
 ## Licence
 
-Source code is licensed under [`Apache-2.0`](LICENSE) (see [`LICENSING.md`](LICENSING.md)). Use of the **Credits** and **XCR** names and the `∀` mark is governed by [`TRADEMARK.md`](TRADEMARK.md).
+Source code is licensed under [`AGPL-3.0-only`](LICENSE) (see [`LICENSING.md`](LICENSING.md)). Use of the **Credits** and **XCR** names and the `∀` mark is governed by [`TRADEMARK.md`](TRADEMARK.md).

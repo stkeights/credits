@@ -9,7 +9,7 @@
 // :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
 // :=========--------###---------------------###--------=========:                                //
 // :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
-// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=========--------#####-----------------#####--------=========:  AGPL-3.0-only                 //
 // :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
 // :---------======###############################======---------:                                //
 // :---------======###############################======---------:  ----------------------------- //
@@ -68,49 +68,92 @@ fn members() -> Vec<String> {
         .collect()
 }
 
-/// Proves the Frozen Mainnet Protocol Invariant at the dependency boundary: every `Cargo.toml`
-/// and `Cargo.lock` across `core/`, `services/`, and `apps/` MUST pin `credits-protocol` strictly
-/// to the archived Epoch-0 commit SHA (`4c2076ebaedefb42be81a5787fe04856dcb5307e`), never a
-/// moving branch, tag, fork, or different commit.
+/// Proves the Folded Monorepo Protocol Invariant at the dependency boundary: `core/protocol/crates/`
+/// holds all 14 protocol crates locally, zero `Cargo.toml` or `Cargo.lock` files across `core/`,
+/// `services/`, and `apps/` reference external `credits-protocol.git` / `xcr-protocol.git` URLs,
+/// and the zero-dependency workspaces (`core/protocol`, `core`, `services`) have zero `source =` entries.
 #[test]
-fn frozen_mainnet_protocol_pin_is_immutable_across_all_workspaces() {
-    const FROZEN_REPO: &str = "https://github.com/stkeights/credits-protocol.git";
-    const FROZEN_REV: &str = "4c2076ebaedefb42be81a5787fe04856dcb5307e";
-    let expected_lock_source =
-        format!("source = \"git+{FROZEN_REPO}?rev={FROZEN_REV}#{FROZEN_REV}\"");
+fn folded_protocol_crates_are_local_and_zero_external_deps() {
+    const PROTOCOL_CRATES: &[(&str, &str)] = &[
+        ("primitives", "xcr-primitives"),
+        ("messages", "xcr-codec"),
+        ("sys", "xcr-csprng"),
+        ("crypto", "xcr-crypto"),
+        ("proofs", "xcr-bulletproofs"),
+        ("proofs", "xcr-stark"),
+        ("proofs", "xcr-stark-circuits"),
+        ("consensus", "xcr-ponc"),
+        ("consensus", "xcr-consensus"),
+        ("consensus", "xcr-epoch-kernel"),
+        ("ledger", "xcr-state"),
+        ("messages", "xcr-wire-protocol"),
+        ("contracts", "xcr-contracts"),
+        ("contracts", "xcr-state-transition"),
+    ];
 
     let repo_root = root().join("..");
-    let lock_files = [
+    let proto_crates_dir = root().join("protocol").join("crates");
+    assert!(
+        proto_crates_dir.is_dir(),
+        "folded core/protocol/crates directory must exist at {}",
+        proto_crates_dir.display()
+    );
+    for (group, name) in PROTOCOL_CRATES {
+        let manifest = proto_crates_dir.join(group).join(name).join("Cargo.toml");
+        assert!(
+            manifest.is_file(),
+            "missing folded protocol crate manifest: {}",
+            manifest.display()
+        );
+    }
+
+    for zero_dep_lock in [
+        root().join("protocol/Cargo.lock"),
+        root().join("Cargo.lock"),
+        repo_root.join("services/Cargo.lock"),
+    ] {
+        assert!(
+            zero_dep_lock.is_file(),
+            "expected zero-dependency lockfile at {}",
+            zero_dep_lock.display()
+        );
+        let text = read_text(&zero_dep_lock);
+        for (idx, line) in text.lines().enumerate() {
+            assert!(
+                !line.trim_start().starts_with("source ="),
+                "{}:{} zero-dependency lockfile must not list external sources: {}",
+                zero_dep_lock.display(),
+                idx + 1,
+                line.trim()
+            );
+        }
+    }
+
+    for lock_path in [
+        root().join("protocol/Cargo.lock"),
         root().join("Cargo.lock"),
         repo_root.join("services/Cargo.lock"),
         repo_root.join("apps/Cargo.lock"),
-    ];
-    let mut lock_matches = 0usize;
-    for lock_path in lock_files {
+        repo_root.join("apps/apps/wallet-wasm/Cargo.lock"),
+        repo_root.join("apps/apps/mobile/android/Cargo.lock"),
+        repo_root.join("apps/apps/mobile/ios/Cargo.lock"),
+    ] {
         if !lock_path.exists() {
             continue;
         }
         let text = read_text(&lock_path);
         for (idx, line) in text.lines().enumerate() {
             let trimmed = line.trim();
-            if trimmed.starts_with("source = \"git+") && trimmed.contains("protocol") {
-                assert_eq!(
-                    trimmed,
-                    expected_lock_source,
-                    "{}:{} drifted from frozen Mainnet credits-protocol rev {FROZEN_REV}",
-                    lock_path.display(),
-                    idx + 1
-                );
-                lock_matches += 1;
-            }
+            assert!(
+                !(trimmed.starts_with("source = \"git+") && trimmed.contains("protocol")),
+                "{}:{} must resolve protocol crates locally, not via git: {trimmed}",
+                lock_path.display(),
+                idx + 1
+            );
         }
     }
-    assert!(
-        lock_matches >= 14,
-        "expected >= 14 pinned credits-protocol entries across Cargo.lock files, found {lock_matches}"
-    );
 
-    fn scan_manifests(dir: &Path, count: &mut usize) {
+    fn scan_manifests(dir: &Path) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
@@ -120,11 +163,11 @@ fn frozen_mainnet_protocol_pin_is_immutable_across_all_workspaces() {
             if path.is_dir() {
                 if matches!(
                     name.to_str(),
-                    Some("target" | ".git" | "node_modules" | "fuzz")
+                    Some("target" | ".git" | "node_modules")
                 ) {
                     continue;
                 }
-                scan_manifests(&path, count);
+                scan_manifests(&path);
             } else if name == "Cargo.toml" {
                 let text = read_text(&path);
                 for (idx, line) in text.lines().enumerate() {
@@ -132,33 +175,36 @@ fn frozen_mainnet_protocol_pin_is_immutable_across_all_workspaces() {
                     if trimmed.starts_with('#') {
                         continue;
                     }
-                    if trimmed.contains("credits-protocol") {
-                        assert!(
-                            trimmed.contains(FROZEN_REPO)
-                                && trimmed.contains(&format!("rev = \"{FROZEN_REV}\""))
-                                && !trimmed.contains("branch =")
-                                && !trimmed.contains("tag ="),
-                            "{}:{} must pin {FROZEN_REPO} at exact rev {FROZEN_REV}: {trimmed}",
-                            path.display(),
-                            idx + 1
-                        );
-                        *count += 1;
-                    }
+                    assert!(
+                        !trimmed.contains("credits-protocol.git")
+                            && !trimmed.contains("xcr-protocol.git"),
+                        "{}:{} must not depend on external git protocol repo: {trimmed}",
+                        path.display(),
+                        idx + 1
+                    );
                 }
             }
         }
     }
 
-    let mut manifest_matches = 0usize;
     for sub in ["core", "services", "apps"] {
         let dir = repo_root.join(sub);
         if dir.is_dir() {
-            scan_manifests(&dir, &mut manifest_matches);
+            scan_manifests(&dir);
         }
     }
+
+    let core_manifest = read_text(root().join("Cargo.toml"));
+    let local_proto_paths = core_manifest
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.starts_with('#') && t.contains("path = \"protocol/crates/")
+        })
+        .count();
     assert!(
-        manifest_matches >= 7,
-        "expected >= 7 pinned credits-protocol Cargo.toml entries, found {manifest_matches}"
+        local_proto_paths >= 14,
+        "expected >= 14 local protocol/crates/ path entries in core/Cargo.toml, found {local_proto_paths}"
     );
 }
 
@@ -170,15 +216,10 @@ fn the_workspace_has_no_third_party_crates_and_the_documents_count_it_right() {
     let external: Vec<&str> = lock
         .lines()
         .filter(|l| l.starts_with("source ="))
-        .filter(|l| {
-            !l.starts_with("source = \"git+https://github.com/stkeights/credits-protocol.git")
-                && !l.starts_with("source = \"git+https://github.com/stkeights/credits-protocol.git")
-                && !l.starts_with("source = \"git+https://github.com/stkeights/credits-protocol.git")
-        })
         .collect();
     assert!(
         external.is_empty(),
-        "third-party crates in Cargo.lock: {external:?}"
+        "third-party or external crates in Cargo.lock: {external:?}"
     );
     let local_names: Vec<&str> = lock
         .split("[[package]]")

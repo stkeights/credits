@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Wallet workspace: single Hero Gradient Balance card, Overview, Send (with local contacts
 //! quick-picker, look-alike poisoning shield & 4-word Check-Words), Receive, Activity, and
 //! Security & Backup (RAM-only non-copyable 24-word grid).

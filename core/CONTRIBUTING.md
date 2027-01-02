@@ -36,37 +36,34 @@ Before editing any file in `xcr-core` (human contributors and AI coding agents a
   ship. Fixes land on `main` first and are copied to the release branch. When changing the
   workspace package version, update the version requirements on local path dependencies too.
 
-## Commits made with an AI agent
+## Commit authorship
 
-Some maintainer work is done with Claude or another AI agent. Those commits name the maintainer
-who asked for the work as the author and credit the agent with a `Co-Authored-By:` trailer, so
-the history shows who is responsible for each change. Set it once in the clone the agent works in:
+All commits must be authored and committed under a human maintainer's identity using Conventional Commits. Do not append AI `Co-Authored-By:` trailers or tool-attribution footers.
 
 ```sh
-git config author.name  "Your Name"
-git config author.email "<id>+<login>@users.noreply.github.com"   # your GitHub noreply address
+git config user.name  "Your Name"
+git config user.email "<id>+<login>@users.noreply.github.com"   # your GitHub noreply address
 ```
 
-The committer stays the agent's own identity, so its signing key still verifies the commit. The
-`Commit authors` CI check fails if a commit is authored by an agent identity.
+CI rejects commits authored by bot/tool identities or carrying AI attribution trailers.
 
 ## Licence of your contribution
 
 By opening a pull request or otherwise contributing, you agree that your contribution is licensed
-under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`) in accordance with Section 5 of
+under the [GNU Affero General Public License, Version 3.0](LICENSE) (`AGPL-3.0-only`, with Section 7 Additional Permission) in accordance with Section 5 of
 that licence, without additional terms (see [LICENSING.md](LICENSING.md)).
 
 ## File header
 
 Every source file starts with the Credits banner: 33 lines, 100 columns wide, which carries the
-`Apache-2.0` licence identifier and the copyright line. Copy it unchanged from any existing file,
+`AGPL-3.0-only` licence identifier and the copyright line. Copy it unchanged from any existing file,
 followed by one blank line. Rust, JavaScript and Solidity files use it as it is (`//` at each end
 of a line); CSS files use `/*` and `*/` in their place, and shell, Python, Perl and PowerShell
 scripts use `##`, so the art keeps its alignment. A script's `#!` line stays first, above the
 banner. Solidity files are the one exception: solc reads every `SPDX-License-Identifier:` in a
 file and refuses to compile one that has two, or one whose value is not a licence name, so in a
 `.sol` file the banner's identifier line drops its colon (a space keeps the width) and a one-line
-`// SPDX-License-Identifier: Apache-2.0` follows the banner.
+`// SPDX-License-Identifier: AGPL-3.0-only` follows the banner.
 
 ## Before you open a pull request
 

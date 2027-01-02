@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Node layout, detached local process lifecycle, background RPC/log telemetry polling,
 //! `systemd` / headless cloud-server parity, P2P Canary self-update hooks, and WAL tools.
 //!

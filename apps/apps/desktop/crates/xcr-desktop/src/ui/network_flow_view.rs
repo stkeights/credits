@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! "My Slice of the Network" view:
 //! - Interactive `xcr-mia-ui` Vector Mesh Topology Canvas (center machine, role-colored spokes,
 //!   animated flow pulses, RTT labels, hover & click selection + Peer Inspector)

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Miner & Node tab dashboard layout: node status hero banner, stat tiles, computer & network
 //! cards, sanitized `node.log` tail card, and peer/epoch pulse sparkline.
 

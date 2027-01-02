@@ -24,4 +24,4 @@ cargo build --manifest-path apps/Cargo.toml --release -p xcr-desktop
 ## Security & License
 
 - Security policy: [SECURITY.md](SECURITY.md)
-- License: [Apache-2.0](LICENSE)
+- License: [AGPL-3.0-only](LICENSE)

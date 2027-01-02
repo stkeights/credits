@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Pure-safe VT/CSI escape sequence and UTF-8 byte stream decoder for Unix raw TTY input,
 //! with a small carry buffer so split escape or multi-byte UTF-8 reads decode losslessly.
 

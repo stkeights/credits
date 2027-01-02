@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Currency, sparkline, address safety grouping, stat tile, and text-wrapping helpers.
 
 use xcr_primitives::{Amount, BITS_PER_CREDIT, group_thousands};

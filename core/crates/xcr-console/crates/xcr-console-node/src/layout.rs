@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Where the wallet and the node keep their files (`CREDITS_HOME`, `CREDITS_NODE_DIR`,
 //! and automatic `/root/testnet-peer` / `/root/mainnet-peer` detection on cloud seed servers).
 

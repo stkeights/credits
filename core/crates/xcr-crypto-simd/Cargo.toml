@@ -9,7 +9,7 @@ repository.workspace = true
 description = "Zero-dependency core::arch SIMD-accelerated CryptoBackend (Q-05) for Credits (XCR) with automatic scalar fallback."
 
 [dependencies]
-xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-crypto = { workspace = true }
 
 # The workspace forbids `unsafe` code. Here it is denied instead, so that only the two
 # architecture-gated `core::arch` intrinsic modules (`x86_64` and `aarch64`) may allow it for

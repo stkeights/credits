@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-only
 # Install unified xcr-console (Wallet + Miner/Node tabs in one app) for the current user.
 set -eu
 

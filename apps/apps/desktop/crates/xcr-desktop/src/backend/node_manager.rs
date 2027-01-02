@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local Credits mesh node & PoNC miner lifecycle manager.
 //!
 //! Fixes both WIP state-machine bugs:

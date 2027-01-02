@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! "Status & Privacy" workspace combining:
 //! 1. Live Network Status (`xcr-credits.net/status/summary.json`, 90-day uptime bar strip,
 //!    component health, active incidents, ongoing work, scheduled protocol changes, remediations,
