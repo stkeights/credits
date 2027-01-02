@@ -84,21 +84,25 @@ impl NodeState {
                 );
                 let prev_q8 = self.canonical_prev_difficulty_q8();
                 let expected_prev_root = self.expected_zk_prev_state_root();
+                let expected_tx_batch_root = self.expected_zk_tx_batch_root();
                 let zk_proofs =
                     self.epoch_zk_batch_proofs(epoch, &self.consensus.active_epoch_seed);
                 let eligible_relays = self.eligible_edge_relays_for_epoch(epoch);
-                let Ok(verified) = verify_seal_shares_with_zk_proofs_bound_and_eligible_relays(
-                    &self.config.rules,
-                    epoch,
-                    &self.consensus.active_epoch_seed,
-                    prev_q8,
-                    expected_prev_root,
-                    &self.consensus.last_seal_shares,
-                    &shares,
-                    max_silence,
-                    &zk_proofs,
-                    eligible_relays.as_ref(),
-                ) else {
+                let Ok(verified) =
+                    xcr_epoch_kernel::verify_seal_shares_with_zk_proofs_pinned_and_eligible_relays(
+                        &self.config.rules,
+                        epoch,
+                        &self.consensus.active_epoch_seed,
+                        prev_q8,
+                        expected_prev_root,
+                        expected_tx_batch_root.as_ref(),
+                        &self.consensus.last_seal_shares,
+                        &shares,
+                        max_silence,
+                        &zk_proofs,
+                        eligible_relays.as_ref(),
+                    )
+                else {
                     return Vec::new();
                 };
                 if verified.voting_author_count() == 0 {
@@ -211,6 +215,28 @@ impl NodeState {
                 return Vec::new();
             };
             let mut journal = SealVoteFileJournal(&self.config.cfg.data_dir);
+            if let Some(vr) = valid_round
+                && vr < round
+                && (state.engine.valid() == Some((vr, id))
+                    || state.engine.polka_certificate(vr, &id).is_some())
+                && state.vote_guard.safety_state().valid != Some((vr, id))
+                && state
+                    .vote_guard
+                    .safety_state()
+                    .valid
+                    .is_none_or(|(prev_r, prev_id)| vr > prev_r || (vr == prev_r && prev_id == id))
+                && let Err(e) = state.vote_guard.record_valid_polka(vr, id, &mut journal)
+            {
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Error,
+                    "seal",
+                    &format!(
+                        "not proposing in epoch {} round {}: could not save valid polka ({e})",
+                        epoch.0, round
+                    ),
+                );
+                return Vec::new();
+            }
             let validator_kp = self.identity.identity.validator_keypair_mut();
             let persisted = match state.vote_guard.sign_and_persist_seal_proposal(
                 &self.config.chain,
@@ -304,11 +330,11 @@ impl NodeState {
         }
         state.relayed.insert((round, id));
         let actions = state.engine.on_proposal(proposal, true);
-        // Send the proposal FIRST, then at most 4 polka prevotes immediately so multi-fragment
-        // bursts stay strictly under `xcr-p2p`'s `MAX_PENDING_PER_PEER = 8` reassembler cap
-        // (periodic gossip cycles any remaining votes cleanly).
+        // Send the proposal FIRST, then at most 3 polka prevotes immediately so multi-fragment
+        // bursts stay strictly <= 4 fragmented messages (well under `xcr-p2p`'s
+        // `MAX_PENDING_PER_PEER = 8` reassembler cap; periodic gossip cycles any remaining votes).
         self.broadcast_to_committee(None, &message);
-        for pv in polka_prevotes.into_iter().take(4) {
+        for pv in polka_prevotes.into_iter().take(3) {
             self.broadcast_to_committee(None, &P2pMessage::seal_vote(pv));
         }
         actions
@@ -419,26 +445,62 @@ impl NodeState {
             } else {
                 None
             };
-            let valid_round = state
-                .engine
-                .proposal(round)
-                .and_then(|p| p.valid_round)
-                .or_else(|| {
-                    state
-                        .engine
-                        .valid()
-                        .filter(|&(vr, vid)| vr < round && Some(vid) == seal_id)
-                        .map(|(vr, _)| vr)
-                });
+            let valid_round = if kind == SealVoteKind::Prevote && seal_id.is_some() {
+                state
+                    .engine
+                    .proposal(round)
+                    .filter(|p| Some(p.seal_id) == seal_id)
+                    .and_then(|p| p.valid_round)
+                    .filter(|&vr| vr < round)
+                    .or_else(|| {
+                        state
+                            .engine
+                            .valid()
+                            .filter(|&(vr, vid)| vr < round && Some(vid) == seal_id)
+                            .map(|(vr, _)| vr)
+                    })
+                    .or_else(|| {
+                        state
+                            .vote_guard
+                            .safety_state()
+                            .valid
+                            .filter(|&(vr, vid)| vr < round && Some(vid) == seal_id)
+                            .map(|(vr, _)| vr)
+                    })
+            } else {
+                None
+            };
             let mut journal = SealVoteFileJournal(&self.config.cfg.data_dir);
-            if let Some((vr, vid)) = state.engine.valid()
-                && !(kind == SealVoteKind::Precommit && round == vr && seal_id == Some(vid))
+            // Determine the exact engine-verified polka required by `SealVoteSafetyGuard` before
+            // signing:
+            // - Non-nil `Precommit(Some(id))`: requires `vote_guard.valid == Some((round, id))` to
+            //   unlock any earlier lock (`vote_safety.rs:827`).
+            // - Non-nil `Prevote(Some(id))` with `valid_round == Some(vr)`: requires
+            //   `vote_guard.valid == Some((vr, id))` when locked on a different seal.
+            // Intentionally do NOT bump `vote_guard.valid` on nil votes so an earlier polka `vr`
+            // remains recordable if the next proposer re-proposes with `valid_round = Some(vr)`.
+            let polka_to_record: Option<(u32, Hash32)> = match (kind, seal_id) {
+                (SealVoteKind::Precommit, Some(target_id))
+                    if state.engine.valid() == Some((round, target_id))
+                        || state.engine.polka_certificate(round, &target_id).is_some() =>
+                {
+                    Some((round, target_id))
+                }
+                (SealVoteKind::Prevote, Some(target_id)) => valid_round
+                    .filter(|&vr| {
+                        state.engine.valid() == Some((vr, target_id))
+                            || state.engine.polka_certificate(vr, &target_id).is_some()
+                    })
+                    .map(|vr| (vr, target_id)),
+                _ => None,
+            };
+            if let Some((vr, vid)) = polka_to_record
                 && state.vote_guard.safety_state().valid != Some((vr, vid))
                 && state
                     .vote_guard
                     .safety_state()
                     .valid
-                    .is_none_or(|(prev_r, _)| vr >= prev_r)
+                    .is_none_or(|(prev_r, prev_id)| vr > prev_r || (vr == prev_r && prev_id == vid))
                 && let Err(e) = state.vote_guard.record_valid_polka(vr, vid, &mut journal)
             {
                 crate::logging::log_event(

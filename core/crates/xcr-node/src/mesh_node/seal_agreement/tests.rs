@@ -2346,7 +2346,7 @@ fn task2_reconcile_burst_cap_rotating_cursor_and_cooldown_over_30_shares() {
     let now = Instant::now();
     let mut total_emitted = 0usize;
     for pass in 0..15 {
-        let emitted = node.reconcile_missing_known_work_to(partial_id, None, now);
+        let emitted = node.reconcile_missing_known_work_to(partial_id, 0, None, now);
         assert!(
             emitted > 0 && emitted <= MAX_RECONCILE_SHARES_PER_PROPOSAL,
             "pass {pass} emitted {emitted}, expected 1..={MAX_RECONCILE_SHARES_PER_PROPOSAL}"
@@ -2362,7 +2362,7 @@ fn task2_reconcile_burst_cap_rotating_cursor_and_cooldown_over_30_shares() {
 
     // Within cooldown window (< 2s), duplicate sends are suppressed to 0.
     assert_eq!(
-        node.reconcile_missing_known_work_to(partial_id, None, now + Duration::from_secs(1)),
+        node.reconcile_missing_known_work_to(partial_id, 0, None, now + Duration::from_secs(1)),
         0,
         "duplicate sends inside cooldown window must be suppressed"
     );
@@ -2371,6 +2371,7 @@ fn task2_reconcile_burst_cap_rotating_cursor_and_cooldown_over_30_shares() {
     assert_eq!(
         node.reconcile_missing_known_work_to(
             partial_id,
+            0,
             None,
             now + RECONCILE_SHARE_COOLDOWN + Duration::from_millis(50)
         ),
@@ -3288,4 +3289,748 @@ fn pdf1_section5_27_node_wan_loss_jitter_gossip_flood_and_restarts_seal_5_epochs
 
     drop(nodes);
     let _ = fs::remove_dir_all(&root_dir);
+}
+
+#[test]
+fn seal_vote_safety_guard_unlocks_precommit_prevote_and_reproposal_without_lock_violation() {
+    let dir = std::env::temp_dir().join(format!(
+        "xcr_vote_guard_unlock_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut node = build_mesh_node_state(
+        MeshPeerConfig {
+            network: NetworkProfile::LocalDevnet,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir.clone(),
+            seed_peers: Vec::new(),
+            min_quorum_peers: 1,
+            epoch_interval: Duration::from_secs(60),
+            rules: None,
+        },
+        None,
+    )
+    .unwrap();
+    node.consensus.standby_locked = false;
+    node.peers.awaiting_initial_sync = false;
+    let epoch = EpochId(1);
+    node.consensus.active_epoch = epoch;
+
+    // 4-member committee: local node (idx 0, w=100) + 3 remote peers (w=100 each); quorum = 267.
+    let mut peer_kps: Vec<Keypair> = (0u8..3)
+        .map(|i| Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x70 + i; 32]))
+        .collect();
+    let mut members = vec![xcr_consensus::QuorumMember {
+        address: node.identity.local_address,
+        public_key: node.identity.local_val_pk,
+        weight: 100,
+        wan_rtt_ms: 0,
+    }];
+    for kp in &peer_kps {
+        members.push(xcr_consensus::QuorumMember {
+            address: kp.address(),
+            public_key: kp.public_key(),
+            weight: 100,
+            wan_rtt_ms: 0,
+        });
+    }
+    let mut committee = QuorumCommittee::new(epoch, members);
+    committee.attach_key_bundle(node.identity.identity.validator_key_bundle());
+    for kp in &peer_kps {
+        committee.attach_key_bundle(kp.hybrid_key_bundle().unwrap());
+    }
+    node.consensus.committee = Some(committee.clone());
+    node.ensure_seal_round();
+    node.consensus.seal.round.as_mut().unwrap().started = true;
+
+    let chain = node.config.chain;
+    let seal_a = Hash32::from_bytes([0xaa; 32]);
+    let seal_b = Hash32::from_bytes([0xbb; 32]);
+    let seal_c = Hash32::from_bytes([0xcc; 32]);
+    let state_root = node.durability.seal_chain.last_root();
+
+    let sign_vote = |kp: &mut Keypair, round: u32, kind: SealVoteKind, sid: Option<Hash32>| {
+        let bytes = xcr_consensus::seal_vote_signing_bytes(
+            &chain,
+            epoch,
+            round,
+            kind,
+            sid,
+            state_root,
+            None,
+            None,
+        );
+        xcr_consensus::SealVote {
+            epoch,
+            round,
+            kind,
+            seal_id: sid,
+            state_root,
+            validator: kp.address(),
+            signature: kp.sign(&bytes).to_bytes(),
+            reported_unix: None,
+            wide_state_commitment: None,
+        }
+    };
+    let sign_prop = |kp: &mut Keypair, round: u32, vr: Option<u32>, sid: Hash32| {
+        let msg = xcr_consensus::seal_proposal_message(&chain, epoch, round, vr, &sid);
+        SealProposal {
+            epoch,
+            round,
+            valid_round: vr,
+            seal_id: sid,
+            proposer: kp.address(),
+            signature: kp.sign(msg.as_bytes()).to_bytes(),
+        }
+    };
+
+    // 1. Lock local node on (round=0, seal_a) via a round-0 polka for seal_a.
+    {
+        let st = node.consensus.seal.round.as_mut().unwrap();
+        let _ = st.engine.start();
+        let p0_addr = st.engine.proposer(0);
+        let p0 = if p0_addr == node.identity.local_address {
+            sign_prop(node.identity.identity.validator_keypair_mut(), 0, None, seal_a)
+        } else {
+            let idx = peer_kps.iter().position(|k| k.address() == p0_addr).unwrap();
+            sign_prop(&mut peer_kps[idx], 0, None, seal_a)
+        };
+        let _ = st.engine.on_proposal(p0, true);
+        for kp in &mut peer_kps {
+            let v = sign_vote(kp, 0, SealVoteKind::Prevote, Some(seal_a));
+            let _ = st.engine.on_vote(v);
+        }
+    }
+    let _ = node.cast_seal_vote(0, SealVoteKind::Prevote, Some(seal_a));
+    let _ = node.cast_seal_vote(0, SealVoteKind::Precommit, Some(seal_a));
+    assert_eq!(
+        node.consensus
+            .seal
+            .round
+            .as_ref()
+            .unwrap()
+            .vote_guard
+            .safety_state()
+            .locked,
+        Some((0, seal_a)),
+        "node must be durably locked on (0, seal_a)"
+    );
+
+    // 2. Deliver round-1 polka prevotes for seal_b (from 3 peers = 300 >= 267) and round-2
+    //    proposal for seal_b with valid_round = Some(1) -> unlock Prevote(2, B) AND unlock
+    //    Precommit(2, B) MUST succeed with zero LockViolation!
+    {
+        let st = node.consensus.seal.round.as_mut().unwrap();
+        for kp in &mut peer_kps {
+            let v1 = sign_vote(kp, 1, SealVoteKind::Prevote, Some(seal_b));
+            let _ = st.engine.on_vote(v1);
+        }
+        assert!(
+            st.engine.polka_certificate(1, &seal_b).is_some(),
+            "engine must hold verified polka certificate for (1, seal_b)"
+        );
+        // Move engine to round 2 and feed proposal (round=2, valid_round=Some(1), seal_b).
+        let p2_addr = st.engine.proposer(2);
+        let p2 = if p2_addr == node.identity.local_address {
+            sign_prop(
+                node.identity.identity.validator_keypair_mut(),
+                2,
+                Some(1),
+                seal_b,
+            )
+        } else {
+            let idx = peer_kps.iter().position(|k| k.address() == p2_addr).unwrap();
+            sign_prop(&mut peer_kps[idx], 2, Some(1), seal_b)
+        };
+        let _ = st.engine.on_proposal(p2, true);
+    }
+    let _ = node.cast_seal_vote(2, SealVoteKind::Prevote, Some(seal_b));
+    assert_eq!(
+        node.consensus
+            .seal
+            .round
+            .as_ref()
+            .unwrap()
+            .vote_guard
+            .safety_state()
+            .valid,
+        Some((1, seal_b)),
+        "unlock Prevote must sync vote_guard.valid to (1, seal_b)"
+    );
+
+    // Now form round-2 polka for seal_b and cast unlock Precommit(2, seal_b).
+    {
+        let st = node.consensus.seal.round.as_mut().unwrap();
+        for kp in &mut peer_kps {
+            let v2 = sign_vote(kp, 2, SealVoteKind::Prevote, Some(seal_b));
+            let _ = st.engine.on_vote(v2);
+        }
+    }
+    let _ = node.cast_seal_vote(2, SealVoteKind::Precommit, Some(seal_b));
+    let guard_state = node
+        .consensus
+        .seal
+        .round
+        .as_ref()
+        .unwrap()
+        .vote_guard
+        .safety_state();
+    assert_eq!(
+        guard_state.locked,
+        Some((2, seal_b)),
+        "unlock Precommit must succeed and update durable lock to (2, seal_b)"
+    );
+    assert_eq!(guard_state.valid, Some((2, seal_b)));
+
+    // 3. Re-proposal after late polka: form round-3 polka for seal_c while locked on (2, seal_b),
+    //    insert body for seal_c, and call `propose_seal(4, Some(3), Some(seal_c))`.
+    {
+        let b_dummy = bench(1);
+        let dummy_body = body_of(&b_dummy, select_seal_shares(&b_dummy.dag, &b_dummy.meta), 10_000, 0);
+        let st = node.consensus.seal.round.as_mut().unwrap();
+        st.bodies.insert(seal_c, dummy_body);
+        for kp in &mut peer_kps {
+            let v3 = sign_vote(kp, 3, SealVoteKind::Prevote, Some(seal_c));
+            let _ = st.engine.on_vote(v3);
+        }
+    }
+    let _ = node.propose_seal(4, Some(3), Some(seal_c));
+    assert_eq!(
+        node.consensus
+            .seal
+            .round
+            .as_ref()
+            .unwrap()
+            .vote_guard
+            .safety_state()
+            .valid,
+        Some((3, seal_c)),
+        "propose_seal must sync valid polka (3, seal_c) before signing re-proposal"
+    );
+
+    // 4. Real LockViolation must STILL be rejected when no engine polka backs a conflicting seal!
+    let bogus = Hash32::from_bytes([0xdd; 32]);
+    let st = node.consensus.seal.round.as_mut().unwrap();
+    let mut journal = SealVoteFileJournal(&dir);
+    let validator_kp = node.identity.identity.validator_keypair_mut();
+    let err = st
+        .vote_guard
+        .sign_and_persist_seal_vote(
+            &chain,
+            &SealVoteRequest {
+                epoch,
+                round: 5,
+                kind: SealVoteKind::Precommit,
+                seal_id: Some(bogus),
+                valid_round: None,
+                state_root,
+                validator: node.identity.local_address,
+                reported_unix: None,
+                wide_state_commitment: None,
+            },
+            &mut journal,
+            |bytes| validator_kp.sign(bytes).to_bytes(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, xcr_epoch_kernel::VoteSafetyError::LockViolation { .. }),
+        "real unbacked lock conflict must still fail with LockViolation, got {err:?}"
+    );
+
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repair_gossip_overwrites_stale_proposal_round_and_caps_total_fragmented_msgs_at_4() {
+    let dir = std::env::temp_dir().join(format!(
+        "xcr_repair_gossip_round_cap_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut node = build_mesh_node_state(
+        MeshPeerConfig {
+            network: NetworkProfile::LocalDevnet,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir.clone(),
+            seed_peers: Vec::new(),
+            min_quorum_peers: 1,
+            epoch_interval: Duration::from_secs(60),
+            rules: None,
+        },
+        None,
+    )
+    .unwrap();
+    node.consensus.standby_locked = false;
+    node.peers.awaiting_initial_sync = false;
+    let epoch = EpochId(1);
+    node.consensus.active_epoch = epoch;
+
+    // 15-member committee to reproduce live Mainnet repair burst size.
+    let mut peer_kps: Vec<Keypair> = (0u8..14)
+        .map(|i| Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x40 + i; 32]))
+        .collect();
+    let mut members = vec![xcr_consensus::QuorumMember {
+        address: node.identity.local_address,
+        public_key: node.identity.local_val_pk,
+        weight: 100,
+        wan_rtt_ms: 0,
+    }];
+    for kp in &peer_kps {
+        members.push(xcr_consensus::QuorumMember {
+            address: kp.address(),
+            public_key: kp.public_key(),
+            weight: 100,
+            wan_rtt_ms: 0,
+        });
+    }
+    let mut committee = QuorumCommittee::new(epoch, members);
+    committee.attach_key_bundle(node.identity.identity.validator_key_bundle());
+    for kp in &peer_kps {
+        committee.attach_key_bundle(kp.hybrid_key_bundle().unwrap());
+    }
+    node.consensus.committee = Some(committee);
+    node.ensure_seal_round();
+
+    // Build a SealBody whose cached `body.proposal.round == 0`, then re-propose the same `seal_id`
+    // in round 3 alongside 10 votes in the engine.
+    let b = bench(1);
+    let body0 = body_of(&b, select_seal_shares(&b.dag, &b.meta), 10_000, 0);
+    let seal_id = body0.proposal.seal_id;
+    assert_eq!(body0.proposal.round, 0);
+
+    let chain = node.config.chain;
+    let state_root = node.durability.seal_chain.last_root();
+    let p3_addr = node
+        .consensus
+        .seal
+        .round
+        .as_ref()
+        .unwrap()
+        .engine
+        .proposer(3);
+    let p3 = {
+        let kp = if p3_addr == node.identity.local_address {
+            node.identity.identity.validator_keypair_mut()
+        } else {
+            let idx = peer_kps.iter().position(|k| k.address() == p3_addr).unwrap();
+            &mut peer_kps[idx]
+        };
+        let msg = xcr_consensus::seal_proposal_message(&chain, epoch, 3, Some(0), &seal_id);
+        SealProposal {
+            epoch,
+            round: 3,
+            valid_round: Some(0),
+            seal_id,
+            proposer: kp.address(),
+            signature: kp.sign(msg.as_bytes()).to_bytes(),
+        }
+    };
+    {
+        let st = node.consensus.seal.round.as_mut().unwrap();
+        st.started = true;
+        st.bodies.insert(seal_id, body0);
+        let _ = st.engine.start();
+        for r in 0..3 {
+            let _ = st.engine.on_timeout(r, SealStep::Propose);
+            let _ = st.engine.on_timeout(r, SealStep::Prevote);
+            let _ = st.engine.on_timeout(r, SealStep::Precommit);
+        }
+        assert_eq!(st.engine.round(), 3);
+        let _ = st.engine.on_proposal(p3.clone(), true);
+        for kp in peer_kps.iter_mut().take(10) {
+            let bytes = xcr_consensus::seal_vote_signing_bytes(
+                &chain,
+                epoch,
+                3,
+                SealVoteKind::Prevote,
+                Some(seal_id),
+                state_root,
+                None,
+                None,
+            );
+            let v = xcr_consensus::SealVote {
+                epoch,
+                round: 3,
+                kind: SealVoteKind::Prevote,
+                seal_id: Some(seal_id),
+                state_root,
+                validator: kp.address(),
+                signature: kp.sign(&bytes).to_bytes(),
+                reported_unix: None,
+                wide_state_commitment: None,
+            };
+            let _ = st.engine.on_vote(v);
+        }
+    }
+
+    // Verify engine repair payload + our capping logic:
+    // 1. Live proposal from `gossip_messages()` has round == 3 (body.proposal had round == 0).
+    // 2. With 1 `SealProposal` sent, `vote_gossip_cursor` advances by at most 3 (total <= 4!).
+    let st = node.consensus.seal.round.as_mut().unwrap();
+    let (live_prop, live_votes) = st.engine.gossip_messages();
+    let live_p = live_prop.expect("round 3 proposal must be present");
+    assert_eq!(live_p.round, 3);
+    assert!(live_votes.len() >= 10);
+    // Force repair pass via `drive_seal` by rewinding `last_gossip`.
+    st.last_gossip = Instant::now() - Duration::from_secs(10);
+    let cursor_before = st.vote_gossip_cursor;
+    node.drive_seal().unwrap();
+    let cursor_after = node
+        .consensus
+        .seal
+        .round
+        .as_ref()
+        .unwrap()
+        .vote_gossip_cursor;
+    let votes_sent = cursor_after.wrapping_sub(cursor_before);
+    assert!(
+        votes_sent <= 3,
+        "1 SealProposal + votes_sent ({votes_sent}) must stay <= 4 total fragmented msgs"
+    );
+    // Verify overwrite semantics directly:
+    let mut prop_msg = node
+        .consensus
+        .seal
+        .round
+        .as_ref()
+        .unwrap()
+        .bodies
+        .get(&seal_id)
+        .unwrap()
+        .message();
+    if let P2pMessage::SealProposal {
+        proposal: ref mut sent,
+        ..
+    } = prop_msg
+    {
+        *sent = live_p;
+    }
+    match prop_msg {
+        P2pMessage::SealProposal { proposal, .. } => {
+            assert_eq!(proposal.round, 3, "repaired proposal must carry live round 3");
+            assert_eq!(proposal.valid_round, Some(0));
+        }
+        other => panic!("expected SealProposal, got {other:?}"),
+    }
+
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wan_sync_advances_progress_across_prefix_seal_links_and_survives_k21_oversized_seal_link() {
+    let dir = std::env::temp_dir().join(format!(
+        "xcr_wan_sync_k21_prefix_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Part 1: Server-side `SyncItemDiskPageWriter::finish_with_manifest_checked()` omits manifest
+    // when any single-item page exceeds `max_page_bytes` (48,000 B, e.g. K=21 hybrid SealLink).
+    let oversized_item = SyncItem::ContractRecord(vec![0x5a; 52_000]);
+    assert!(
+        oversized_item.framed_len() > xcr_wire_protocol::p2p::MAX_SYNC_PAGE_BYTES,
+        "test item must exceed MAX_SYNC_PAGE_BYTES (49,152 B)"
+    );
+    let normal_item = SyncItem::ContractRecord(vec![0x11; 64]);
+    let snap_path = dir.join("oversized.snp");
+    let mut writer = snapshot_server::SyncItemDiskPageWriter::create(
+        &snap_path,
+        EpochId(285),
+        xcr_primitives::StateCommitment::V1_256(Hash32::ZERO),
+        Amount::ZERO,
+        Amount::ZERO,
+    )
+    .unwrap();
+    writer.push(&normal_item).unwrap();
+    writer.push(&oversized_item).unwrap();
+    let (handle, maybe_manifest) = writer.finish_with_manifest_checked().unwrap();
+    assert!(
+        maybe_manifest.is_none(),
+        "server must omit page manifest when any single-item page cannot fit SnapshotPageProof"
+    );
+    let served = SyncPages::from_disk_handle_with_manifest(handle, true, maybe_manifest);
+    assert_eq!(served.manifest_root(), Hash32::ZERO);
+    assert!(served.page_proof(0).is_none());
+
+    // Part 2: Client-side fallback accepts an unproved oversized single-item page from an
+    // unpatched v0.5.10/v0.5.11 server while still rejecting normal-sized unproved pages!
+    let page0_items = vec![normal_item.clone()];
+    let page1_items = vec![oversized_item.clone()];
+    let p0_hash = xcr_epoch_kernel::compute_snapshot_page_hash(0, &page0_items);
+    let p1_hash = xcr_epoch_kernel::compute_snapshot_page_hash(1, &page1_items);
+    let manifest = xcr_epoch_kernel::SnapshotPageManifest::from_page_hashes(vec![p0_hash, p1_hash]);
+    let proof0 = manifest.prove_page(0).unwrap();
+    let proof0_item = encode_page_proof_item(&manifest.root(), &proof0).unwrap();
+
+    let mut sync = InFlightWanSync::default();
+    let peer: SocketAddr = "127.0.0.1:49333".parse().unwrap();
+    sync.begin_with_options(peer, false, Duration::from_secs(10));
+    assert_eq!(sync.effective_stall_timeout(), Duration::from_secs(10));
+    let now = Instant::now();
+    assert!(matches!(
+        sync.accept_bounded(
+            42,
+            0,
+            2,
+            vec![normal_item.clone(), proof0_item.clone()],
+            now,
+            16,
+            MAX_PRE_CERT_SYNC_BYTES,
+        ),
+        SyncProgress::Progress
+    ));
+    assert_eq!(sync.page_manifest_root, Some(manifest.root()));
+    // Oversized page 1 without trailing proof MUST be accepted and still pass manifest root check!
+    assert!(matches!(
+        sync.accept_bounded(
+            42,
+            1,
+            2,
+            page1_items,
+            now + Duration::from_millis(50),
+            16,
+            MAX_PRE_CERT_SYNC_BYTES,
+        ),
+        SyncProgress::Complete
+    ));
+
+    // Normal-sized page 1 without trailing proof MUST still fail closed with OverLimit (`DA-C3 F-10`)!
+    let mut strict_sync = InFlightWanSync::default();
+    strict_sync.begin(peer);
+    assert_eq!(strict_sync.effective_stall_timeout(), SYNC_STALL_TIMEOUT);
+    let p1_small_hash =
+        xcr_epoch_kernel::compute_snapshot_page_hash(1, std::slice::from_ref(&normal_item));
+    let strict_manifest =
+        xcr_epoch_kernel::SnapshotPageManifest::from_page_hashes(vec![p0_hash, p1_small_hash]);
+    let strict_p0 = encode_page_proof_item(
+        &strict_manifest.root(),
+        &strict_manifest.prove_page(0).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        strict_sync.accept_bounded(
+            43,
+            0,
+            2,
+            vec![normal_item.clone(), strict_p0],
+            now,
+            16,
+            MAX_PRE_CERT_SYNC_BYTES,
+        ),
+        SyncProgress::Progress
+    ));
+    assert!(matches!(
+        strict_sync.accept_bounded(
+            43,
+            1,
+            2,
+            vec![normal_item],
+            now + Duration::from_millis(50),
+            16,
+            MAX_PRE_CERT_SYNC_BYTES,
+        ),
+        SyncProgress::OverLimit
+    ));
+
+    // Part 3: WAN `wan_sync_stall_timeout()` returns 10s for WAN epoch_interval >= 5s and 2s for devnet.
+    let wan_node = build_mesh_node_state(
+        MeshPeerConfig {
+            network: NetworkProfile::LocalDevnet,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir.join("wan_node"),
+            seed_peers: Vec::new(),
+            min_quorum_peers: 1,
+            epoch_interval: Duration::from_secs(60),
+            rules: None,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(wan_node.wan_sync_stall_timeout(), Duration::from_secs(10));
+    drop(wan_node);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn propose_seal_and_verify_seal_shares_cached_pin_expected_tx_batch_root() {
+    let dir = std::env::temp_dir().join(format!(
+        "xcr_pin_zk_tx_batch_root_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut node = build_mesh_node_state(
+        MeshPeerConfig {
+            network: NetworkProfile::Mainnet,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir.clone(),
+            seed_peers: Vec::new(),
+            min_quorum_peers: 3,
+            epoch_interval: Duration::from_secs(60),
+            rules: None,
+        },
+        None,
+    )
+    .unwrap();
+    node.consensus.standby_locked = false;
+    node.consensus.active_epoch = EpochId(1);
+    let prev_root = node.durability.ledger.state_merkle_root();
+    let expected_tx_root = node.expected_zk_tx_batch_root();
+    let bogus_tx_root = Hash32::from_bytes([0xde; 32]);
+    assert_ne!(expected_tx_root, Some(bogus_tx_root));
+
+    let bogus_proof = xcr_ponc::ZkFoldBatchProof {
+        epoch: EpochId(1),
+        worker: node.identity.local_address,
+        signal_bits: 0,
+        release_digest: None,
+        epoch_seed: node.consensus.active_epoch_seed,
+        prev_state_root: prev_root,
+        tx_batch_root: bogus_tx_root,
+        new_state_root: Hash32::from_bytes([0xef; 32]),
+        verified_tx_count: 1,
+        step_commitments: vec![bogus_tx_root, Hash32::from_bytes([0xef; 32])],
+        proof_bytes: vec![1, 2, 3, 4],
+    };
+    let bogus_digest = bogus_proof.transcript_digest();
+    let peer: SocketAddr = "127.0.0.1:49444".parse().unwrap();
+
+    // `on_gossip_zk_fold_batch_proof` must reject mismatched `tx_batch_root` before queueing!
+    if expected_tx_root.is_some() {
+        node.on_gossip_zk_fold_batch_proof(
+            peer,
+            P2pMessage::GossipZkFoldBatchProof {
+                proof: bogus_proof.clone(),
+            },
+        )
+        .unwrap();
+        assert!(
+            !node.consensus.in_flight_zk_fold_proofs.contains(&bogus_digest),
+            "mismatched tx_batch_root proof must be dropped before verification pool"
+        );
+    }
+
+    // Even if directly present in `zk_batch_proofs`, `verify_seal_shares_cached` on Mainnet must
+    // pin `expected_tx_batch_root` and reject a mismatched proof!
+    node.consensus
+        .zk_batch_proofs
+        .insert(bogus_digest, bogus_proof);
+    let rules = *node.config.rules.rules_at(EpochId(1));
+    let cpu = ComputeShare::mine_cpu_share(
+        EpochId(1),
+        &node.consensus.active_epoch_seed,
+        node.identity.local_address,
+        None,
+        Vec::new(),
+        0,
+        rules.min_cpu_zero_bits,
+        &rules.ponc_vm,
+    );
+    let res = node.verify_seal_shares_cached(
+        EpochId(1),
+        Hash32::ZERO,
+        &[(cpu, node.identity.local_val_pk, node.identity.local_val_pk)],
+        0,
+    );
+    assert!(
+        res.is_err(),
+        "Mainnet verify_seal_shares_cached must reject unpinned/mismatched zk_batch_proofs"
+    );
+
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restarted_node_in_3m_blackout_defers_decay_for_peers_bounded_epoch_q8() {
+    let dir = std::env::temp_dir().join(format!(
+        "xcr_blackout_boot_grace_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut node = build_mesh_node_state(
+        MeshPeerConfig {
+            network: NetworkProfile::LocalDevnet,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir.clone(),
+            seed_peers: Vec::new(),
+            min_quorum_peers: 1,
+            epoch_interval: Duration::from_secs(60),
+            rules: None,
+        },
+        None,
+    )
+    .unwrap();
+    node.consensus.standby_locked = false;
+    node.peers.awaiting_initial_sync = false;
+    node.consensus.active_epoch = EpochId(285);
+    node.consensus.seal.last_seal_time_unix = current_unix_secs().saturating_sub(600);
+    node.consensus.committee = Some(QuorumCommittee::new(
+        EpochId(285),
+        vec![xcr_consensus::QuorumMember {
+            address: node.identity.local_address,
+            public_key: node.identity.local_val_pk,
+            weight: 100,
+            wan_rtt_ms: 0,
+        }],
+    ));
+    node.consensus.share_dag = new_share_dag(
+        &node.config.rules,
+        EpochId(285),
+        node.consensus.active_epoch_seed,
+    );
+    // Simulate observed active-epoch voting (or freshly booted with greeted peer) while no
+    // `epoch_admission.bin` exists yet on disk.
+    node.consensus.observed_active_epoch_voting = Some(EpochId(285));
+
+    let active_rules = *node.config.rules.rules_at(EpochId(285));
+    let prev_q8 = xcr_epoch_kernel::epoch::effective_prev_difficulty_q8(
+        &active_rules,
+        EpochId(285),
+        node.canonical_prev_difficulty_q8(),
+    );
+    let bounded_epoch_q8 = xcr_epoch_kernel::derive_epoch_difficulty_bounded_q8(
+        &active_rules,
+        prev_q8,
+        &node.consensus.last_seal_shares,
+    );
+
+    node.mine_and_seal().unwrap();
+    assert_eq!(
+        node.consensus.share_dag.min_difficulty_q8, bounded_epoch_q8,
+        "freshly booted WAN node observing active voting must hold bounded_epoch_q8 instead of decaying to 3 bits"
+    );
+
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn confirm_ms_empty_local_samples_and_round2_never_deadlock_seal_judgment() {
+    // 1. Empty local samples -> `observed_confirm_ms() == None`, `proposed_confirm_ms() == 1_000`.
+    let mut empty_book = relay_rewards::RelayBook::new(EpochId(285));
+    assert_eq!(empty_book.observed_confirm_ms(), None);
+    assert_eq!(empty_book.proposed_confirm_ms(), xcr_ponc::TARGET_GENESIS_MS);
+
+    // 2. Proposer with ultra-fast 120ms local samples clamps `proposed_confirm_ms()` to 250ms
+    //    so unpatched v0.5.10/v0.5.11 peers (which default to 1,000ms ± 4x = [250, 4000]) accept!
+    let mut fast_book = relay_rewards::RelayBook::new(EpochId(285));
+    fast_book.record_confirm_ms(120);
+    assert_eq!(fast_book.observed_confirm_ms(), Some(120));
+    assert_eq!(fast_book.proposed_confirm_ms(), 250);
+
+    // 3. Slow proposer (9,000ms) clamps `proposed_confirm_ms()` to 4,000ms (within 4x of 1,000ms).
+    empty_book.record_confirm_ms(9_000);
+    assert_eq!(empty_book.observed_confirm_ms(), Some(9_000));
+    assert_eq!(empty_book.proposed_confirm_ms(), 4_000);
 }

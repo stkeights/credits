@@ -238,7 +238,7 @@ impl NodeState {
                         if !self.peers.p2p_request_budget.allow_response_bytes(
                             src,
                             msg.encoded_size_hint(),
-                            false,
+                            true,
                             now,
                         ) {
                             break;
@@ -345,7 +345,7 @@ impl NodeState {
         {
             return false;
         }
-        self.peers.wan_sync.begin(peer);
+        self.begin_wan_sync(peer, false);
         let _ = send_encrypted(
             &mut self.peers.endpoint,
             &mut self.peers.sessions,
