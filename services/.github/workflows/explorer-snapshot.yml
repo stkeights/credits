@@ -3,7 +3,7 @@ name: Publish Explorer Snapshot
 # Periodically samples the trusted seed quorum with keyless `xcr-explorer --snapshot` and
 # publishes the aggregate-only JSON to the `explorer-data` orphan branch at `explorer.json`,
 # which `xcr-credits.net` reads from:
-#   https://raw.githubusercontent.com/xcr-org/xcr-services/explorer-data/explorer.json
+#   https://raw.githubusercontent.com/stkeights/credits/explorer-data/explorer.json
 #
 # Set repository variable `XCR_EXPLORER_NETWORK` to `mainnet` when switching the live site
 # from Testnet to Mainnet (defaults to `testnet` before 2027-01-01T00:00:00Z, `mainnet` after).
@@ -61,7 +61,7 @@ jobs:
           if [ -n "${ORG_TOKEN:-}" ]; then
             auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
             export GIT_CONFIG_COUNT=1
-            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_KEY_0="http.https://github.com/stkeights/.extraheader"
             export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
           fi
           cargo fetch --locked

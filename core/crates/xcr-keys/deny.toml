@@ -33,7 +33,7 @@
 ## ============================================================================================== ##
 
 # Supply-chain rules for xcr-keys, checked in CI by `cargo deny check`.
-# Zero crates.io or third-party dependencies: only first-party xcr-org Git repos under Apache-2.0.
+# Zero crates.io or third-party dependencies: only first-party stkeights Git repos under Apache-2.0.
 
 [graph]
 targets = [

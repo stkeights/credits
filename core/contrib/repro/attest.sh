@@ -40,7 +40,7 @@
 #
 # It signs with ssh-keygen (OpenSSH 8.1 or later, on every Linux, macOS and Windows 10+), in the
 # namespace "xcr-build", so the signature can't be passed off as anything else. Then it prints
-# what to add to the `build-attestations` branch of xcr-org/xcr-core:
+# what to add to the `build-attestations` branch of stkeights/credits:
 #
 #   <tag>/<name>/SHA256SUMS
 #   <tag>/<name>/SHA256SUMS.sig
@@ -84,7 +84,7 @@ cat <<MSG
 
 Signed $SUMS ($(wc -l < "$SUMS" | tr -d ' ') files).
 
-Publish it: open a pull request to the build-attestations branch of xcr-org/xcr-core that adds
+Publish it: open a pull request to the build-attestations branch of stkeights/credits that adds
     $TAG/$NAME/SHA256SUMS
     $TAG/$NAME/SHA256SUMS.sig
 for example:

@@ -10,7 +10,7 @@
 //!
 //! Changing RFC 8032 Ed25519 scalar clamping, `wire_blob` encoding, or OpenSSH line/fingerprint
 //! formatting prevents custodians from regenerating pinned release and rotation keys.
-//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use xcr_crypto::operator_keys::{

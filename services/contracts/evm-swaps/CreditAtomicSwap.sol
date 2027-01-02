@@ -41,7 +41,7 @@
 // POST-LAUNCH CHANGE IMPACT: [CUSTODY-STORAGE-FROZEN] (once deployed)
 // Currently unaudited and undeployed; once deployed on EVM chains, the SHA-256 HTLC preimage
 // check, `_escrowId` derivation, public ABI, and L2 timelock staggers are immutable on-chain.
-// See xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md.
+// See stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md.
 
 // The compiler is pinned to the exact version the tests compile it with (package.json,
 // EVM version `cancun`), so every chain gets the same runtime bytecode from the same source.
@@ -74,7 +74,7 @@ pragma solidity 0.8.38;
 /// it. So the gap between the two expiries is at least **one hour plus that window**: 1 hour on
 /// Ethereum, 13 hours on Optimism or Base, 25 hours on Arbitrum One (and on any chain whose
 /// window you do not know). The same rule is written in
-/// https://github.com/xcr-org/.github/blob/main/docs/BITCOIN_ETHEREUM_XRP.md (section 5.2) and
+/// https://github.com/stkeights/credits/blob/main/docs/BITCOIN_ETHEREUM_XRP.md (section 5.2) and
 /// applied by the web wallet (`SwapSchedule` in
 /// `xcr-web-wallet`'s `crates/xcr-web-wallet/src/live_wallet/instruments.rs`).
 ///

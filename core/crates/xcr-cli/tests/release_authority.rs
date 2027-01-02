@@ -51,7 +51,7 @@ use xcr_cli::{
     cli_release_keygen, cli_release_sign_manifest, cli_release_verify_manifest,
 };
 
-const URL: &str = "https://github.com/xcr-org/xcr-desktop/releases/download/v0.6.0/xcr-desktop.exe";
+const URL: &str = "https://github.com/stkeights/credits/releases/download/v0.6.0/xcr-desktop.exe";
 
 fn test_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("xcr-release-{name}-{}", std::process::id()));
@@ -166,7 +166,7 @@ fn one_manifest_signs_every_platform_and_each_build_verifies_only_as_itself() {
     fs::write(&mac_intel, vec![0x22u8; 8_192]).unwrap();
     let linux = dir.join("xcr-desktop-linux-x86_64");
     fs::write(&linux, vec![0x33u8; 8_192]).unwrap();
-    let base = "https://github.com/xcr-org/xcr-desktop/releases/download/desktop-0.6.600/";
+    let base = "https://github.com/stkeights/credits/releases/download/desktop-0.6.600/";
     let (arm_url, intel_url, linux_url) = (
         format!("{base}Credits-macos-aarch64.app.zip"),
         format!("{base}Credits-macos-x86_64.app.zip"),

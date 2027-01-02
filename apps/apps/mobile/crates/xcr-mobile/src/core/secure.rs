@@ -50,7 +50,7 @@
 //!
 //! Changing the device passphrase wrapper (`wallet_passphrase`), secure-store slot names, or
 //! key-wrapping conventions locks existing local device installs (24-word recovery phrase
-//! restore still works). See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! restore still works). See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::collections::HashMap;
 use std::fmt;

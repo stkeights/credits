@@ -1,10 +1,10 @@
-# Code owners for xcr-keys. See xcr-org/.github/docs/GOVERNANCE.md §4 and §10.
+# Code owners for xcr-keys. See stkeights/credits/docs/GOVERNANCE.md §4 and §10.
 #
 # GitHub requests a review from the owners of every path a pull request touches once
 # "Require review from Code Owners" is enabled in the branch ruleset (not active yet).
 #
-# When organisation teams are created, replace @stkeights with @xcr-org/maintainers on the
-# catch-all line and @xcr-org/consensus-reviewers on key-derivation and supply-chain paths.
+# When organisation teams are created, replace @stkeights with @stkeights on the
+# catch-all line and @stkeights on key-derivation and supply-chain paths.
 
 *                               @stkeights
 

@@ -39,7 +39,7 @@
 //!
 //! Zero L1 fork impact, but changing this AEAD envelope layout, domain-separated key/nonce
 //! derivation, or magic AAD strands users' encrypted multichain history and state files.
-//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::io;
 use std::path::Path;

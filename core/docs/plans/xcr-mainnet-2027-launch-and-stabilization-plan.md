@@ -6,7 +6,7 @@ As of 29 Dec 2026, 6:43 PM AEST. Execution guide for the five consolidated publi
 | --- | --- | --- | --- |
 | 5 repos | 29–31 Dec | 1 Jan 00Z | 3,000 min (1 Jan) |
 
-> **Governance alert — Enterprise trial cancelled 26 Dec:** The `xcr-org` GitHub Enterprise trial was cancelled on 26 Dec 2026 (01:56 UTC), reverting the organization to the **Free plan**. Enterprise-governed 2FA, billing, and org policies were detached, and any internal repositories were converted to private. Live checks show all five core repos plus `.github` are `public`, while `xcr-tui` is `private` and archived. Branch protection on `xcr-core` `main` is currently **disabled**.
+> **Governance alert — Enterprise trial cancelled 26 Dec:** The `stkeights` GitHub Enterprise trial was cancelled on 26 Dec 2026 (01:56 UTC), reverting the organization to the **Free plan**. Enterprise-governed 2FA, billing, and org policies were detached, and any internal repositories were converted to private. Live checks show all five core repos plus `.github` are `public`, while `xcr-tui` is `private` and archived. Branch protection on `xcr-core` `main` is currently **disabled**.
 
 ## Verified repository and CI status
 
@@ -26,7 +26,7 @@ Live GitHub state reflects the 5-repository consolidation; older launch-plan ref
 ### 29 Dec AEST — Ceremony Day 1 & org security audit
 
 - Confirm Bitcoin genesis checkpoint ceremony opened at **10:00 AM AEST** (`2026-12-29T00:00:00Z`) and record candidate BTC anchor block hashes.
-- Verify `xcr-org` Free-plan settings in GitHub UI: re-enforce owner 2FA, confirm no unintended private repos beyond archived `xcr-tui`, and audit member roles.
+- Verify `stkeights` Free-plan settings in GitHub UI: re-enforce owner 2FA, confirm no unintended private repos beyond archived `xcr-tui`, and audit member roles.
 - Triage CodeQL `Analyze (actions)` annotations locally on `xcr-protocol`, `xcr-websites`, and `.github` without burning scarce Actions minutes.
 - Confirm `release/0.5` (`6fd5de6`, 4 Dec) is either retired or rebased; do not cut mainnet binaries from stale branches.
 
@@ -90,7 +90,7 @@ Mitigation: Run Rust checks and reproducible builds locally on 29–31 Dec; rese
 
 `High`
 
-Detaching `xcr-org` from the cancelled Enterprise trial removed centralized 2FA and policy enforcement; `xcr-core` `main` is unprotected.
+Detaching `stkeights` from the cancelled Enterprise trial removed centralized 2FA and policy enforcement; `xcr-core` `main` is unprotected.
 
 Mitigation: Manually verify owner 2FA, collaborator permissions, and repo visibility on 29 Dec; turn on branch protection once CI is green post-reset.
 
@@ -113,7 +113,7 @@ Mitigation: Follow the 5-repo release sequence (`protocol → core → apps → 
 ## Sources
 
 1. [Credits (XCR) Mainnet Security & Launch Plan](https://docs.google.com/document/d/1hOXU0ifyKnFI0ocvdmFAQpdWn20ocRNHjx-mREqd86o/edit) (Google Doc).
-2. GitHub repositories: [xcr-protocol](https://github.com/xcr-org/xcr-protocol), [xcr-core](https://github.com/xcr-org/xcr-core), [xcr-apps](https://github.com/xcr-org/xcr-apps), [xcr-services](https://github.com/xcr-org/xcr-services), [xcr-websites](https://github.com/xcr-org/xcr-websites), [.github](https://github.com/xcr-org/.github).
-3. GitHub release: [xcr-core v0.5.204-testnet](https://github.com/xcr-org/xcr-core/releases/tag/v0.5.204-testnet) (26 Dec 2026).
+2. GitHub repositories: [xcr-protocol](https://github.com/stkeights/credits-protocol), [xcr-core](https://github.com/stkeights/credits), [xcr-apps](https://github.com/stkeights/credits), [xcr-services](https://github.com/stkeights/credits), [xcr-websites](https://github.com/stkeights/credits-websites), [.github](https://github.com/stkeights/credits).
+3. GitHub release: [xcr-core v0.5.204-testnet](https://github.com/stkeights/credits/releases/tag/v0.5.204-testnet) (26 Dec 2026).
 4. GitHub Support notices (26 Dec 2026): *xcr-org Enterprise trial cancellation* and *removal from enterprise* (Gmail).
-5. GitHub Actions CodeQL notifications (26–28 Dec 2026): `xcr-protocol` ([run 52322089486](https://github.com/xcr-org/xcr-protocol/actions/runs/52322089486)), `xcr-websites` ([run 52320405257](https://github.com/xcr-org/xcr-websites/actions/runs/52320405257)), `xcr-core` `release/0.5` ([run 51937998985](https://github.com/xcr-org/xcr-core/actions/runs/51937998985), [run 51937999012](https://github.com/xcr-org/xcr-core/actions/runs/51937999012)).
+5. GitHub Actions CodeQL notifications (26–28 Dec 2026): `xcr-protocol` ([run 52322089486](https://github.com/stkeights/credits-protocol/actions/runs/52322089486)), `xcr-websites` ([run 52320405257](https://github.com/stkeights/credits-websites/actions/runs/52320405257)), `xcr-core` `release/0.5` ([run 51937998985](https://github.com/stkeights/credits/actions/runs/51937998985), [run 51937999012](https://github.com/stkeights/credits/actions/runs/51937999012)).

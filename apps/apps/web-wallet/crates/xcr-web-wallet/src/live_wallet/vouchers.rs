@@ -38,7 +38,7 @@
 //!
 //! Changing the local sealed `XCRVCH01` bearer voucher store format, key derivation, or voucher
 //! token encoding strands users' unclaimed bearer vouchers.
-//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

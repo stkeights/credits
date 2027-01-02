@@ -241,7 +241,7 @@ impl DesktopRelease {
             std::env::temp_dir().join(format!("xcr-desktop-verify-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let base = "https://github.com/xcr-org/xcr-desktop/releases/download/desktop-0.6.42/";
+        let base = "https://github.com/stkeights/credits/releases/download/desktop-0.6.42/";
         let windows = b"MZ the windows build".to_vec();
         let linux = b"\x7fELF the linux build".to_vec();
         std::fs::write(dir.join("xcr-desktop-windows-x86_64.exe"), &windows).unwrap();
@@ -327,7 +327,7 @@ fn the_verifier_checks_a_desktop_build_against_its_signed_update_manifest() {
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
         format!(
-            "version=0.6.42.abcdef1\nbuild=42\nurl=https://github.com/xcr-org/xcr-desktop/releases/download/desktop-0.6.42/xcr-desktop-linux-x86_64\nsha256={}\n",
+            "version=0.6.42.abcdef1\nbuild=42\nurl=https://github.com/stkeights/credits/releases/download/desktop-0.6.42/xcr-desktop-linux-x86_64\nsha256={}\n",
             xcr_codec::hex::hex_encode(&sha256(b"\x7fELF the linux build"))
         )
     );

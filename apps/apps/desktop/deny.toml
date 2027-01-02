@@ -64,7 +64,7 @@ allow = [
 # The GUI stack (eframe, wgpu, winit) pulls two versions of some small crates; that is noise,
 # not a risk, so it is reported without failing the build.
 multiple-versions = "warn"
-# A crates.io dependency must state a version. The xcr-org git dependencies are pinned by tag
+# A crates.io dependency must state a version. The stkeights git dependencies are pinned by tag
 # or commit instead (Cargo.lock records the commit), which is allowed because xcr-desktop is
 # never published to crates.io (`publish = false`).
 wildcards = "deny"

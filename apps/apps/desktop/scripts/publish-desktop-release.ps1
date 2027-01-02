@@ -1,4 +1,4 @@
-## ============================================================================================== ##
+﻿## ============================================================================================== ##
 ##                          ..::-----::..                                                         ##
 ##                    ..::--=============--::..                     CREDITS (XCR)                 ##
 ##              ..::--=========================--::..               ----------------------------- ##
@@ -105,7 +105,7 @@ param(
     [string]$ManifestBranch = "",
     # Repositories that carry that branch. xcr-core's copy is the one 0.4.x apps read; keep it
     # until no 0.4.x installs remain.
-    [string[]]$ManifestRepos = @("xcr-org/xcr-apps", "xcr-org/xcr-core"),
+    [string[]]$ManifestRepos = @("stkeights/credits"),
     # Where the release keys live; defaults to this checkout's .local-secrets.
     [string]$SecretsDir = "",
     # How many agreeing builders are required. 0 (default) computes the fault-tolerant quorum
@@ -127,7 +127,7 @@ $ErrorActionPreference = "Stop"
 $DesktopRoot = Split-Path -Parent $PSScriptRoot
 $WorkspaceRoot = Split-Path -Parent (Split-Path -Parent $DesktopRoot)
 Set-Location $WorkspaceRoot
-$Repo = "xcr-org/xcr-apps"
+$Repo = "stkeights/credits"
 $ReleaseWorkflow = "$Repo/.github/workflows/release.yml"
 
 $BuildNumFile = Join-Path $DesktopRoot "BUILD_NUMBER"
@@ -285,14 +285,14 @@ $CliExe = if (Test-Path (Join-Path $SiblingCore "Cargo.toml")) {
     $PinnedCoreRev = $CoreRev
     if ($PinnedCoreRev -eq "" -and (Test-Path (Join-Path $WorkspaceRoot "Cargo.lock"))) {
         $LockRaw = [System.IO.File]::ReadAllText((Join-Path $WorkspaceRoot "Cargo.lock"))
-        $CoreMatch = [regex]::Match($LockRaw, 'git\+https://github\.com/xcr-org/xcr-core\.git[^#"]*#([0-9a-f]{40})')
+        $CoreMatch = [regex]::Match($LockRaw, 'git\+https://github\.com/stkeights/credits\.git[^#"]*#([0-9a-f]{40})')
         if ($CoreMatch.Success) { $PinnedCoreRev = $CoreMatch.Groups[1].Value }
     }
     if ($PinnedCoreRev -notmatch '^[0-9a-f]{40}$') {
         throw "No local sibling xcr-core checkout found and no pinned 40-hex xcr-core rev in Cargo.lock; check out sibling ../xcr-core or pass -CoreRev <40-hex-sha> (unpinned branch installs are forbidden)."
     }
     $ToolsDir = Join-Path $WorkspaceRoot "target\release\core-cli"
-    & cargo install --locked --root $ToolsDir --git https://github.com/xcr-org/xcr-core.git --rev $PinnedCoreRev xcr-cli
+    & cargo install --locked --root $ToolsDir --git https://github.com/stkeights/credits.git --rev $PinnedCoreRev xcr-cli
     if ($LASTEXITCODE -ne 0) { throw "cargo install xcr-cli at pinned rev $PinnedCoreRev failed" }
     Join-Path $ToolsDir "bin\xcr-cli.exe"
 }

@@ -67,7 +67,7 @@
 #           keyholders are added, a k-of-n policy (05 and its commitment). The all-zero
 #           placeholder is refused. A later build that pins 05 no longer accepts the 04 key.
 # verifier  downloads xcr-release-verify for Linux x86-64, Linux ARM64 and Windows from the
-#           GitHub release <tag> of xcr-org/xcr-core, checks each file's build-provenance
+#           GitHub release <tag> of stkeights/credits, checks each file's build-provenance
 #           attestation (built by that repository's release workflow from that tag), and writes
 #           the tag and each file's SHA-256 into:
 #             scripts/install.sh            VERIFIER_TAG, VERIFIER_SHA256
@@ -87,7 +87,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PARENT_ROOT="$(cd "$ROOT/.." && pwd)"
-REPO="xcr-org/xcr-core"
+REPO="stkeights/credits"
 
 usage() { sed -n '/^#   scripts\/pin-release-authority.sh keys/,/^#$/p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 fail() { echo "error: $*" >&2; exit 1; }

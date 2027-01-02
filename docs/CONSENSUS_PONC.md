@@ -2,7 +2,7 @@
 
 # Credits (`XCR`) consensus specification
 
-**Applies to:** `core-0.5.7` (December 2026) · **Crates:** `xcr-ponc`, `xcr-consensus`, `xcr-epoch-kernel` (in `xcr-protocol`), `xcr-node` (in `xcr-core`), and `xcr-console` (in `xcr-org/xcr-console`)
+**Applies to:** `core-0.5.7` (December 2026) · **Crates:** `xcr-ponc`, `xcr-consensus`, `xcr-epoch-kernel` (in `xcr-protocol`), `xcr-node` (in `xcr-core`), and `xcr-console` (in `stkeights/credits`)
 
 This specification covers Proof of Network Compute (PoNC), the Epoch Share-DAG that pays participants, the committees that confirm payments, and how new XCR is issued.
 

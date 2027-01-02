@@ -1,6 +1,6 @@
 # What This Repository Runs
 
-The canonical Credits (`XCR`) five-layer testing standard (claims ledger, crate/wiring tests, network harness, attack/fuzzing, and long-horizon simulations) lives in [`.github/docs/TESTING.md`](https://github.com/xcr-org/.github/blob/main/docs/TESTING.md). Rules-layer verification runs in `xcr-protocol` (14-crate `#![no_std]`, dependency `layers`, `firewall`, `domain_inventory`, and golden-vector suites), while runtime and network verification runs in `xcr-core` (`xcr-claims`, `xcr-testnet`, `xcr-sim`, `xcr-bench-fuzz`, and `tools/differential` / `xcr-differential`).
+The canonical Credits (`XCR`) five-layer testing standard (claims ledger, crate/wiring tests, network harness, attack/fuzzing, and long-horizon simulations) lives in [`.github/docs/TESTING.md`](https://github.com/stkeights/credits/blob/main/docs/TESTING.md). Rules-layer verification runs in `xcr-protocol` (14-crate `#![no_std]`, dependency `layers`, `firewall`, `domain_inventory`, and golden-vector suites), while runtime and network verification runs in `xcr-core` (`xcr-claims`, `xcr-testnet`, `xcr-sim`, `xcr-bench-fuzz`, and `tools/differential` / `xcr-differential`).
 
 GitHub Actions in `xcr-console` runs two workflows from `.github/workflows/`:
 

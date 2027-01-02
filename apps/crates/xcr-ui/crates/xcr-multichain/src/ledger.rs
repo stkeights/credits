@@ -48,7 +48,7 @@
 //!
 //! Zero L1 fork impact, but changing `XCRXHST1` magic, key/nonce domain tags, or binary record
 //! encoding strands users' encrypted external-chain tax and transaction history.
-//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::fs;
 use std::io;

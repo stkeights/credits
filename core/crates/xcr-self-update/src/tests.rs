@@ -609,7 +609,7 @@ fn https_fallback_rejects_loopback_private_link_local_and_passes_globoff() {
     assert!(!super::https_fallback::CURL_SAFE_HTTPS_FLAGS.contains(&"-L"));
 
     for good in [
-        "https://github.com/xcr-org/xcr-core/releases/download/v0.5.7/xcr-headless-node-linux-x86_64",
+        "https://github.com/stkeights/credits/releases/download/v0.5.7/xcr-headless-node-linux-x86_64",
         "https://releases.credits.example:8443/v0.5.7/node.bin",
         "https://93.184.216.34/node.bin",
         "https://[2606:4700:4700::1111]/node.bin",
@@ -621,7 +621,7 @@ fn https_fallback_rejects_loopback_private_link_local_and_passes_globoff() {
     }
 
     for bad in [
-        "http://github.com/xcr-org/xcr-core/releases/download/v1/node",
+        "http://github.com/stkeights/credits/releases/download/v1/node",
         "https://localhost/node",
         "https://sub.localhost:8443/node",
         "https://printer.local/node",

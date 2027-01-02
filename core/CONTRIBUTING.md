@@ -4,25 +4,25 @@
 
 Thank you for your interest in Credits. Code reviews, security reports, bug reports and benchmark
 results are all welcome through GitHub issues and pull requests. Please report security issues
-privately through [GitHub Security Advisories](https://github.com/xcr-org/xcr-core/security/advisories/new),
-never in a public issue or pull request (see [docs/SECURITY.md](https://github.com/xcr-org/.github/blob/main/docs/SECURITY.md) §5 and
-[docs/GOVERNANCE.md](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md) §9).
+privately through [GitHub Security Advisories](https://github.com/stkeights/credits/security/advisories/new),
+never in a public issue or pull request (see [docs/SECURITY.md](https://github.com/stkeights/credits/blob/main/docs/SECURITY.md) §5 and
+[docs/GOVERNANCE.md](https://github.com/stkeights/credits/blob/main/docs/GOVERNANCE.md) §9).
 
 ## Required reading before making changes
 
 Before editing any file in `xcr-core` (human contributors and AI coding agents alike), read:
 
 - **[`AGENTS.md`](AGENTS.md)** — `xcr-core` thin-shell runtime rules, mandatory wiring of all 11 §3.4 Sans-I/O drivers, Windows/Linux hardening, and verification commands.
-- **[Coding Standards and Hardening (`docs/CODING_STANDARDS_AND_HARDENING.md`)](https://github.com/xcr-org/.github/blob/main/docs/CODING_STANDARDS_AND_HARDENING.md)** — mandatory defensive-Rust, consensus, cryptographic, end-to-end wiring, and OS security standards.
-- **[Post-Launch Change Boundaries (`docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`)](https://github.com/xcr-org/.github/blob/main/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md)** — read-only `xcr-protocol` consolidation map, `Post-Launch Change Impact` headers, §3.4 Sans-I/O driver wiring rules, and CI/reproducible-build boundaries.
+- **[Coding Standards and Hardening (`docs/CODING_STANDARDS_AND_HARDENING.md`)](https://github.com/stkeights/credits/blob/main/docs/CODING_STANDARDS_AND_HARDENING.md)** — mandatory defensive-Rust, consensus, cryptographic, end-to-end wiring, and OS security standards.
+- **[Post-Launch Change Boundaries (`docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`)](https://github.com/stkeights/credits/blob/main/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md)** — read-only `xcr-protocol` consolidation map, `Post-Launch Change Impact` headers, §3.4 Sans-I/O driver wiring rules, and CI/reproducible-build boundaries.
 
 ## How changes are made
 
-[docs/GOVERNANCE.md](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md) is the full process. In short:
+[docs/GOVERNANCE.md](https://github.com/stkeights/credits/blob/main/docs/GOVERNANCE.md) is the full process. In short:
 
 - **Consensus changes start as a proposal.** Anything that changes what nodes compute, a message
   or record format, a parameter or the release rule needs an improvement proposal in
-  [docs/proposals/](https://github.com/xcr-org/.github/blob/main/docs/proposals/README.md) before code is merged. Apps, websites, the gateway
+  [docs/proposals/](https://github.com/stkeights/credits/blob/main/docs/proposals/README.md) before code is merged. Apps, websites, the gateway
   and node changes outside consensus don't.
 - **Work in a fork and open a pull request against `main`.** Sign every commit
   (`git config commit.gpgsign true`, with a GPG or SSH signing key added to your GitHub
@@ -73,8 +73,8 @@ file and refuses to compile one that has two, or one whose value is not a licenc
 Run the same checks that continuous integration runs, with the pinned Rust toolchain (`1.100.0` in `rust-toolchain.toml`, matching `xcr-protocol`'s `rust-version`). If you are developing alongside a local `../xcr-protocol` checkout, run `sh scripts/enable-local-patch.sh` (or `.\scripts\enable-local-patch.ps1`) during local iteration and `sh scripts/pin-revs.sh` before opening a pull request:
 
 ```sh
-# 1. Confirm that Cargo.lock lists no third-party crates (only xcr-org/xcr-protocol is permitted) and passes deny.toml
-grep '^source =' Cargo.lock | grep -v 'xcr-org/xcr-protocol'
+# 1. Confirm that Cargo.lock lists no third-party crates (only stkeights/credits-protocol is permitted) and passes deny.toml
+grep '^source =' Cargo.lock | grep -v 'stkeights/credits-protocol'
 cargo deny check
 
 # 2. Check formatting, run Clippy on all targets with warnings as errors, and run the full test suite (including xcr-claims)
@@ -86,7 +86,7 @@ cargo test --workspace
 
 A new rules crate must be listed in `xcr-protocol`'s `crates/contracts/xcr-contracts/tests/layers.rs`, and a new crate in `xcr-core` must be added to the workspace and pass `crates/xcr-claims/tests/workspace.rs` (`unsafe_code` is forbidden everywhere except `xcr-gpu-sys`, scoped `core::arch` SIMD modules in `xcr-crypto-simd`, scoped dual-stack UDP FFI modules in `xcr-net-socket`, `xcr-secrets`'s `owner_only::windows_acl` module, and `xcr-csprng` in `xcr-protocol`). A change that
 alters a message or record format that nodes already exchange or store needs network coordination;
-see [docs/UPGRADES.md](https://github.com/xcr-org/.github/blob/main/docs/UPGRADES.md), section 10.
+see [docs/UPGRADES.md](https://github.com/stkeights/credits/blob/main/docs/UPGRADES.md), section 10.
 
 Some changes span several repositories (`xcr-protocol`, `xcr-core`, `xcr-console`,
 `xcr-keys`, `xcr-gateway`, `xcr-web-wallet`, `xcr-explorer`, `xcr-evm-swaps`,
@@ -94,4 +94,4 @@ Some changes span several repositories (`xcr-protocol`, `xcr-core`, `xcr-console
 (`protocol-X.Y.Z`, then `core-X.Y.Z`, then downstream consumers), keeping the bundled
 `assets/licences.txt` notices current with `cargo fetch`, and regenerating the
 `xcr-websites` reference documents (`scripts/dev-site.rs` and `web/org/tools/build.rs`),
-see [docs/RELEASE_AND_OPERATIONS.md](https://github.com/xcr-org/.github/blob/main/docs/RELEASE_AND_OPERATIONS.md).
+see [docs/RELEASE_AND_OPERATIONS.md](https://github.com/stkeights/credits/blob/main/docs/RELEASE_AND_OPERATIONS.md).

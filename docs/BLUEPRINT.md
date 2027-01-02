@@ -120,10 +120,10 @@ flowchart TD
   </picture>
 </p>
 
-Credits is organised across [`github.com/xcr-org`](https://github.com/xcr-org) (see [Release and operations](RELEASE_AND_OPERATIONS.md) for the release order and update tiers):
+Credits is organised across [`github.com/stkeights`](https://github.com/stkeights) (see [Release and operations](RELEASE_AND_OPERATIONS.md) for the release order and update tiers):
 
 - **`xcr-protocol`**: 14 deterministic protocol-rules crates (`xcr-primitives`, `xcr-codec`, `xcr-csprng`, `xcr-crypto`, `xcr-ponc`, `xcr-bulletproofs`, `xcr-stark`, `xcr-stark-circuits`, `xcr-consensus`, `xcr-epoch-kernel`, `xcr-state`, `xcr-wire-protocol`, `xcr-contracts`, `xcr-state-transition`) with **zero external dependencies** and zero network sockets.
-- **`xcr-core`**: 25 Rust crates with **zero external dependencies**—core runtime/node library, wallet SDK, `xcr-cli`, unified `xcr-console` (6 crates), `xcr-operator-keys`, and CLI/validator installers. *(Canonical protocol documentation lives in `xcr-org/.github/docs/`.)*
+- **`xcr-core`**: 25 Rust crates with **zero external dependencies**—core runtime/node library, wallet SDK, `xcr-cli`, unified `xcr-console` (6 crates), `xcr-operator-keys`, and CLI/validator installers. *(Canonical protocol documentation lives in `stkeights/credits/docs/`.)*
 - **`xcr-console`**: Unified zero-third-party-dependency 40-FPS terminal application (`xcr-console`, 6 crates) combining the Wallet tab, Compute / Node (`Miner & Node`) tab, background node lifecycle, and headless server mode (`peer`, `daemon`, `genesis-status`, `compact-wal`, `repair-wal`, `self-check`), with `install.sh` and `install.ps1` source installers.
 - **`xcr-keys`**: Air-gapped phrase-derived key-ceremony utility (`crates/xcr-operator-keys`, providing `xcr-operator-keys` and `xcr-keys`, zero third-party Rust crates).
 - **`xcr-gateway`**, **`xcr-web-wallet`**, **`xcr-explorer`**, **`xcr-evm-swaps`**: Zero-dependency headless HTTP/JSON-RPC payment gateway workspace (5 crates: `xcr-http-kit`, `xcr-tx-broadcaster`, `xcr-merchant-pos`, `xcr-http402`, `xcr-gateway`), plus dedicated repositories for the loopback browser wallet (`xcr-web-wallet`), public status snapshotter (`xcr-explorer`), and immutable Solidity EVM atomic-swap contract (`xcr-evm-swaps/CreditAtomicSwap.sol`).
@@ -139,7 +139,7 @@ The crates are kept in three layers: rules (`xcr-protocol`), node and client (`x
 ```text
 xcr-core/
 ├── assets/brand/                   Shield mark, Double-Bar V symbol and PNG exports
-├── docs/README.md                  Pointer to canonical protocol docs in xcr-org/.github/docs/
+├── docs/README.md                  Pointer to canonical protocol docs in stkeights/credits/docs/
 ├── scripts/
 │   ├── enable-local-patch.{sh,ps1} Point Cargo at a sibling ../xcr-protocol checkout for offline work
 │   ├── install.sh, install.ps1     Installers for xcr-cli (signed archive manifest)

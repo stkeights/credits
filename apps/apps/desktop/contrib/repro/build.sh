@@ -36,7 +36,7 @@
 # Rebuilds Credits Desktop in the locked environment and prints the SHA-256 list of what it
 # built. This is what an independent builder runs (docs/REPRODUCIBLE_BUILDS.md):
 #
-#   git clone https://github.com/xcr-org/xcr-apps && cd xcr-apps
+#   git clone https://github.com/stkeights/credits && cd xcr-apps
 #   git checkout desktop-0.5.204           # the release tag to check
 #   contrib/repro/build.sh desktop-0.5.204 # results in ./repro-desktop-0.5.204/dist
 #   contrib/repro/attest.sh repro-desktop-0.5.204/dist/SHA256SUMS --tag desktop-0.5.204 \

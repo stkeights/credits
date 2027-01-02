@@ -2,7 +2,7 @@
 
 # Governance and release process
 
-**Applies to:** `core-0.5.7` and all `xcr-org` repositories · **Last updated:** 20 December 2026
+**Applies to:** `core-0.5.7` and all `stkeights` repositories · **Last updated:** 20 December 2026
 
 > [!IMPORTANT]
 > **Executive summary:** Under the **Frozen Mainnet Protocol Invariant**, `xcr-protocol` locks permanently read-only before Mainnet Epoch 0 (`Activation::Fixed` and Mainnet `RuleSchedule` mutations are forbidden on Mainnet). Post-launch Mainnet updates are strictly **Tier 1** client/gateway releases or **Tier 2** signed node-binary updates verified by five autonomous node safeguards (§8, [UPGRADES.md](UPGRADES.md) §12). Release authority progresses one-way from **Phase 1 (`Keyholders`)** to permanent, keyholder-free **Phase 2 (`Network`)** governed by 85% reproducible-build compute signalling.
@@ -37,7 +37,7 @@ This document sets out who decides what, how a change travels from an idea to a 
 - **In force since December 2026 (five money safeguards):** all five safeguards that keep any upgrade away from the money (§8, [UPGRADES.md](UPGRADES.md) §12): the money-rule check (`--constitution-report`), the shadow run (`--shadow-replay`), private holder consent (`holder_signal` / `SetHolderTally`, active from Mainnet genesis alongside the open shielded pool), automatic rollback, and the notice period.
 - **Not active yet:** branch protection on `main` and `release/*` (signed commits, green CI, two approvals, code-owner review). Until it is switched on, the maintainer commits directly to `main`. §10 lists the exact GitHub settings that switch it on.
 
-For opening your first pull request, see [CONTRIBUTING.md](https://github.com/xcr-org/xcr-core/blob/main/CONTRIBUTING.md). For the Frozen Mainnet Protocol Invariant, node release verification, and non-Mainnet rule activation mechanics, see [UPGRADES.md](UPGRADES.md).
+For opening your first pull request, see [CONTRIBUTING.md](https://github.com/stkeights/credits/blob/main/CONTRIBUTING.md). For the Frozen Mainnet Protocol Invariant, node release verification, and non-Mainnet rule activation mechanics, see [UPGRADES.md](UPGRADES.md).
 
 ### Release lifecycle in brief
 
@@ -317,7 +317,7 @@ epoch announced in advance for a consensus-bug fix (§4 there).
 ## 9. Security fixes
 
 Vulnerabilities are reported privately through
-[GitHub Security Advisories](https://github.com/xcr-org/xcr-core/security/advisories/new), as
+[GitHub Security Advisories](https://github.com/stkeights/credits/security/advisories/new), as
 [SECURITY.md](SECURITY.md) §5 describes, never in a public issue or pull request. Each of the
 four websites names the same channel in `/.well-known/security.txt` (RFC 9116), for example
 `https://xcr-credits.org/.well-known/security.txt`.
@@ -350,11 +350,11 @@ reports problems after a push instead of blocking it. These settings are switche
 project starts taking outside pull requests, for each versioned repository (for
 `xcr-websites`, use only `main`). Names are those used by GitHub in December 2026.
 
-**Organisation (`github.com/xcr-org` → Settings).**
+**Repository owner (`github.com/stkeights` → Settings).**
 1. Authentication security: require two-factor authentication for everyone.
 2. Teams: create `maintainers` and `consensus-reviewers`, then replace `@stkeights` in each
-   repository's `.github/CODEOWNERS` with `@xcr-org/maintainers`, and in the rules-layer lines of
-   `xcr-core` with `@xcr-org/consensus-reviewers`.
+   repository's `.github/CODEOWNERS` with `@stkeights`, and in the rules-layer lines of
+   `xcr-core` with `@stkeights`.
 
 **Each repository → Settings → General → Pull Requests.** Allow squash merging and rebase
 merging; turn off merge commits. Turn on "Always suggest updating pull request branches" and

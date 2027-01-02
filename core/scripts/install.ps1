@@ -34,13 +34,13 @@
 
 # Credits (∀ / XCR) — Zero-Dependency Binary Installer (Windows x86_64)
 # Usage: take the copy of this script from a release tag, read it, then run it (README.md):
-#   Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/xcr-org/xcr-core/<tag>/scripts/install.ps1 -OutFile install.ps1
+#   Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/stkeights/credits/<tag>/scripts/install.ps1 -OutFile install.ps1
 #   $env:XCR_VERSION = "<tag>"; powershell -ExecutionPolicy Bypass -File .\install.ps1
 #
 # Installs xcr-cli.exe from the updated version named in $env:XCR_VERSION. That tag is immutable:
 # it must match ^v[0-9].* and must not be a branch name (main, master, or HEAD). This script does not
 # follow the release-channels branch and does not ask GitHub which updated version is "latest".
-# For the live 60-FPS terminal wallet, miner, and server node (`xcr-console.exe`), see https://github.com/xcr-org/xcr-console.
+# For the live 60-FPS terminal wallet, miner, and server node (`xcr-console.exe`), see https://github.com/stkeights/credits.
 #
 # What it checks. Each updated version has a signed archive manifest (XCR_ARCHIVES_V1): every archive's
 # name and SHA-256, the tag and the channel, approved with the authentication key and the release key.
@@ -318,7 +318,7 @@ try {
     Write-Host "     xcr-cli release-verify --manifest credits-archives.manifest"
     Write-Host ""
     Write-Host "  2. Install Credits Console (TUI wallet, miner & server node):"
-    Write-Host "     git clone https://github.com/xcr-org/xcr-core; cd xcr-core; .\crates\xcr-console\install.ps1"
+    Write-Host "     git clone https://github.com/stkeights/credits; cd xcr-core; .\crates\xcr-console\install.ps1"
     Write-Host ""
     Write-Host "  3. Join the Live Global Public Testnet with xcr-console:"
     Write-Host "     xcr-console peer --testnet --bind 0.0.0.0:9501 --data-dir .\my-testnet-node"

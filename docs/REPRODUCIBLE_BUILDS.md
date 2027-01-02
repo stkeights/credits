@@ -114,7 +114,7 @@ about 15 GB of free disk and an hour or less. On Windows use WSL 2 with Docker D
 Docker Desktop.
 
 ```sh
-git clone https://github.com/xcr-org/xcr-core && cd xcr-core
+git clone https://github.com/stkeights/credits && cd xcr-core
 git checkout v0.5.6                # the release tag; the build environment comes from it
 contrib/repro/build.sh v0.5.6      # results in ./repro-v0.5.6/dist
 cat repro-v0.5.6/dist/SHA256SUMS
@@ -134,7 +134,7 @@ contrib/repro/attest.sh repro-v0.5.6/dist/SHA256SUMS --tag v0.5.6 --key ~/.ssh/i
 
 It signs `SHA256SUMS` with `ssh-keygen -Y sign` in the namespace `xcr-build` (any SSH key works;
 keep the same one for every release), checks the signature, and prints the two files to add to
-the `build-attestations` branch of `xcr-org/xcr-core` by pull request:
+the `build-attestations` branch of `stkeights/credits` by pull request:
 
 ```text
 v0.5.6/<you>/SHA256SUMS
@@ -153,8 +153,8 @@ manifest ([RELEASE_AND_OPERATIONS.md](RELEASE_AND_OPERATIONS.md), *Signed releas
 the keyholders signed it only after the builders agreed (§6). To check the builders yourself:
 
 ```sh
-git clone https://github.com/xcr-org/xcr-core && cd xcr-core
-gh release download v0.5.6 --repo xcr-org/xcr-core --dir rel --pattern 'credits-*'
+git clone https://github.com/stkeights/credits && cd xcr-core
+gh release download v0.5.6 --repo stkeights/credits --dir rel --pattern 'credits-*'
 contrib/repro/check-builds.sh v0.5.6 --release-files rel
 ```
 
@@ -186,7 +186,7 @@ gives the line to look for in `SHA256SUMS`. Best of all, build it yourself (§3)
    - **Dissent and emergency handling:** Any disagreement halts by default unless a broken or compromised builder is explicitly excluded via `--ignore-dissent <builder>`. An explicit, loudly logged `--emergency-single-builder` flag allows a reviewable hotfix when multiple builders are simultaneously unreachable, while still requiring at least one listed builder's local rebuild to match every release file byte-for-byte.
    - **Custodian co-signing:** Once a `k`-of-`n` policy is active, each keyholder co-signs only after that check passes ([KEY_CEREMONY.md](KEY_CEREMONY.md) §7), so the release signature on the archive manifest lands only on reproduced bytes.
 
-Credits Desktop uses the same reproducible setup in `xcr-desktop` (prepared for when windowed desktop releases begin after the text-app launch): its own `contrib/repro/` builds the app for Windows and Linux with the `xcr-cli` it carries, and `scripts/publish-desktop-release.ps1` checks the desktop builders before it signs the update manifest. Desktop builders sign the same way, on the `build-attestations` branch of `xcr-org/xcr-desktop`.
+Credits Desktop uses the same reproducible setup in `xcr-desktop` (prepared for when windowed desktop releases begin after the text-app launch): its own `contrib/repro/` builds the app for Windows and Linux with the `xcr-cli` it carries, and `scripts/publish-desktop-release.ps1` checks the desktop builders before it signs the update manifest. Desktop builders sign the same way, on the `build-attestations` branch of `stkeights/credits`.
 
 > [!NOTE]
 > **Install rule: Phase 1 (`Keyholders`) to keyholder-free Phase 2 (`Network`)**

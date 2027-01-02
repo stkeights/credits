@@ -49,16 +49,16 @@
 #    still checking >=1 local rebuild)
 #
 # Target alignment:
-#   --core    (xcr-org/xcr-core):    linux-x86_64, windows-x86_64
+#   --core    (stkeights/credits):    linux-x86_64, windows-x86_64
 #                                    (checked by scripts/install.sh and scripts/install.ps1)
-#   --console (xcr-org/xcr-console): node-linux-x86_64, node-linux-aarch64, node-windows-x86_64,
+#   --console (stkeights/credits): node-linux-x86_64, node-linux-aarch64, node-windows-x86_64,
 #                                    and node-macos-arm64 when published
 #                                    (checked by scripts/redeploy-testnet-node.sh)
 #
 # An updated version, once the release key exists:
 # 1. For xcr-core, this script checks that the fault-tolerant quorum of listed builders reproduced
 #    the files (contrib/repro/check-builds.sh). For xcr-console, it checks build-provenance
-#    attestations from xcr-org/xcr-console's build.yml for that tag, cross-checks SHA256SUMS and
+#    attestations from stkeights/credits's build.yml for that tag, cross-checks SHA256SUMS and
 #    credits-archives.manifest.unsigned if present, and checks builder attestations when supplied.
 # 2. Under a single pinned launch key (CLAIM-REL-05, no --policy), --wallet signs and verifies
 #    the manifest directly. Under a k-of-n policy (--policy and --wallet), it approves the
@@ -174,10 +174,10 @@ fi
 
 case "$PRODUCT" in
     core)
-        [ -n "$REPO" ] || REPO="xcr-org/xcr-core"
+        [ -n "$REPO" ] || REPO="stkeights/credits"
         ;;
     console)
-        [ -n "$REPO" ] || REPO="xcr-org/xcr-core"
+        [ -n "$REPO" ] || REPO="stkeights/credits"
         ;;
     *)
         echo "error: --product must be core or console, not '$PRODUCT'" >&2

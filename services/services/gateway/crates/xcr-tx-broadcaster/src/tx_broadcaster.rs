@@ -12,7 +12,7 @@
 //!
 //! Changing `xcrrelay1_` / `xcroffline1_` payload codecs, multipart QR framing, or the
 //! `POST /api/relay` and `GET /api/relay-status` HTTP wire contract breaks offline/air-gapped
-//! wallet relay interoperability. See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! wallet relay interoperability. See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

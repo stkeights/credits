@@ -36,8 +36,8 @@
 # (.github/workflows/ci.yml) against the locked dependency graph in Cargo.lock.
 #
 # Like xcr-core and xcr-gateway, xcr-web-wallet uses no third-party crates: its only dependencies
-# are Credits' own crates from xcr-org's Git repositories (Cargo.toml). A crate from any registry
-# (crates.io or otherwise), or from a Git repository outside xcr-org, fails CI, and so does any
+# are Credits' own crates from stkeights's Git repositories (Cargo.toml). A crate from any registry
+# (crates.io or otherwise), or from a Git repository outside stkeights, fails CI, and so does any
 # crate not under Apache-2.0.
 
 [graph]
@@ -58,7 +58,7 @@ ignore = []
 
 [licenses]
 version = 2
-# xcr-web-wallet and every xcr-org crate are the project's own, under Apache-2.0.
+# xcr-web-wallet and every stkeights crate are the project's own, under Apache-2.0.
 allow = ["Apache-2.0"]
 confidence-threshold = 0.93
 private = { ignore = false }
@@ -69,7 +69,7 @@ wildcards = "deny"
 allow-wildcard-paths = true
 
 [sources]
-# No registry at all, and Git only from xcr-org.
+# No registry at all, and Git only from stkeights.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = []

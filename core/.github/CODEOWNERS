@@ -4,8 +4,8 @@
 # becomes mandatory only once "Require review from Code Owners" is switched on in the branch
 # ruleset (docs/GOVERNANCE.md §10), which is not active yet.
 #
-# When the organisation's teams exist, replace @stkeights with @xcr-org/maintainers on the
-# first line and with @xcr-org/consensus-reviewers on the rules-layer lines. The last matching
+# When the organisation's teams exist, replace @stkeights with @stkeights on the
+# first line and with @stkeights on the rules-layer lines. The last matching
 # line wins, so the specific paths come after the catch-all.
 
 *                                   @stkeights

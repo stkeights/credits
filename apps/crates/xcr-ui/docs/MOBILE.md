@@ -2,8 +2,8 @@
 
 # Credits mobile engine
 
-The shared phone wallet engine (`xcr-mobile`) and the Android / iOS platform crates now live in [`xcr-org/xcr-mobile`](https://github.com/xcr-org/xcr-mobile).
+The shared phone wallet engine (`xcr-mobile`) and the Android / iOS platform crates now live in [`stkeights/credits`](https://github.com/stkeights/credits).
 
-See [`docs/MOBILE.md` there](https://github.com/xcr-org/xcr-mobile/blob/main/docs/MOBILE.md) for screens, architecture and snapshot tests.
+See [`docs/MOBILE.md` there](https://github.com/stkeights/credits/blob/main/docs/MOBILE.md) for screens, architecture and snapshot tests.
 
 This repository still holds the design system (`crates/xcr-ui`) and the Other-assets library (`crates/xcr-multichain`) that mobile pins by git `rev`.

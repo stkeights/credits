@@ -8,7 +8,7 @@
 //!
 //! Changing the encrypted `XCRMPAS1` micropass budget book strands local site-budget state, and
 //! changing the `<xcr-micropass>` / HTTP 402 browser-wallet handshake breaks embedded sites.
-//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::path::Path;
 use std::{fs, io};

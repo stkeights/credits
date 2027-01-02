@@ -2,9 +2,9 @@
 
 # Credits for iPhone and iPad: platform guide
 
-`xcr-ios` is the iOS platform layer for **Credits (`XCR`)**. Wallet state, cryptography ([`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) and [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)), the shared design system ([`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui)) and the touch screens ([`xcr-org/xcr-mobile`](https://github.com/xcr-org/xcr-mobile)) are shared. This directory contains only the iOS bindings, the app metadata, the licence notices and the build checks.
+`xcr-ios` is the iOS platform layer for **Credits (`XCR`)**. Wallet state, cryptography ([`stkeights/credits-protocol`](https://github.com/stkeights/credits-protocol) and [`stkeights/credits`](https://github.com/stkeights/credits)), the shared design system ([`stkeights/credits`](https://github.com/stkeights/credits)) and the touch screens ([`stkeights/credits`](https://github.com/stkeights/credits)) are shared. This directory contains only the iOS bindings, the app metadata, the licence notices and the build checks.
 
-For the wallet's screens and the design system, see [`docs/MOBILE.md`](../../docs/MOBILE.md) in `xcr-mobile` and [`docs/DESIGN.md`](https://github.com/xcr-org/xcr-ui/blob/main/docs/DESIGN.md) in `xcr-ui`. The iOS shell path-depends on `crates/xcr-mobile` and pins `xcr-ui` in [`crates/xcr-ios/Cargo.toml`](../crates/xcr-ios/Cargo.toml).
+For the wallet's screens and the design system, see [`docs/MOBILE.md`](../../docs/MOBILE.md) in `xcr-mobile` and [`docs/DESIGN.md`](https://github.com/stkeights/credits/blob/main/docs/DESIGN.md) in `xcr-ui`. The iOS shell path-depends on `crates/xcr-mobile` and pins `xcr-ui` in [`crates/xcr-ios/Cargo.toml`](../crates/xcr-ios/Cargo.toml).
 
 ## Platform integration (`crates/xcr-ios`)
 

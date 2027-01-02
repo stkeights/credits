@@ -56,7 +56,7 @@
 //!
 //! Zero L1 fork impact, but changing BIP-32/BIP-84/BIP-44/SLIP-0010 derivation paths or XRPL
 //! family-seed extraction strands users' external-chain funds for the same recovery phrase.
-//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use xcr_crypto::multichain_hd::{self, MultichainId, MultichainNetwork, UtxoBranch};
 use zeroize::{Zeroize, ZeroizeOnDrop};

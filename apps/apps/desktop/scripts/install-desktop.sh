@@ -36,7 +36,7 @@
 # POST-LAUNCH CHANGE IMPACT [UPGRADE-ABI-FROZEN]
 # Pinned release authority keys and xcr-release-verify tag/SHA-256 hash form the bootstrap trust
 # anchor for published installers; keep in lockstep with signed release manifests and key rotation
-# rules. See xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md.
+# rules. See stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md.
 
 # Credits Desktop installer for Linux (x86_64). Windows uses install-desktop.ps1. Credits for
 # macOS is coming soon: until its updated versions are published, this installer says so on a Mac. The
@@ -44,7 +44,7 @@
 #
 # Installs one named updated version, never "the latest": the download and the updated version's signed
 # manifest (desktop-update.manifest) come from
-# https://github.com/xcr-org/xcr-apps/releases/download/<tag>/, over HTTPS (TLS 1.2+). It is
+# https://github.com/stkeights/credits/releases/download/<tag>/, over HTTPS (TLS 1.2+). It is
 # installed only if that manifest is signed with the authentication key and the release key this script pins, a k-of-n
 # release policy (Credits Desktop is one build for every network, so it takes the Mainnet rule),
 # is for this tag, and signs the download's SHA-256. The check is made by xcr-release-verify, a
@@ -67,7 +67,7 @@
 # The copy of this script published with each updated version carries that updated version's tag:
 #
 #   curl --proto '=https' --tlsv1.2 -fsSL \
-#     https://github.com/xcr-org/xcr-apps/releases/download/<tag>/install-desktop.sh | bash
+#     https://github.com/stkeights/credits/releases/download/<tag>/install-desktop.sh | bash
 #
 # The copy in the repository carries none and needs XCR_DESKTOP_TAG=<tag>.
 #
@@ -96,7 +96,7 @@ RELEASE_AUTHORITY_KEY="047607a9f259aea2fb71c55a7bced469bc9e5cb5b6652e9126d7b39fe
 VERIFIER_TAG=""
 VERIFIER_SHA256=""
 
-REPO="xcr-org/xcr-apps"
+REPO="stkeights/credits"
 INSTALL_DIR="${XCR_INSTALL_DIR:-$HOME/.local/bin}"
 APP_DIR="${XCR_APP_DIR:-$HOME/Applications}"
 TAG="${XCR_DESKTOP_TAG:-$PINNED_TAG}"
@@ -185,7 +185,7 @@ sha256_of() {
 
 echo "Downloading the release verifier (xcr-release-verify, xcr-core ${VERIFIER_TAG})..."
 VERIFIER="${TMP_DIR}/xcr-release-verify"
-fetch "${XCR_VERIFIER_URL:-https://github.com/xcr-org/xcr-core/releases/download/${VERIFIER_TAG}/xcr-release-verify-linux-x86_64}" "${VERIFIER}"
+fetch "${XCR_VERIFIER_URL:-https://github.com/stkeights/credits/releases/download/${VERIFIER_TAG}/xcr-release-verify-linux-x86_64}" "${VERIFIER}"
 if [ "$(sha256_of "${VERIFIER}")" != "${VERIFIER_SHA256}" ]; then
   fail "SECURITY ALERT: the downloaded xcr-release-verify doesn't match the SHA-256 pinned in this installer; nothing was installed"
 fi

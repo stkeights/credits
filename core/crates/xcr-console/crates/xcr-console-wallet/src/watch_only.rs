@@ -8,7 +8,7 @@
 //!
 //! Changing the `xcrwatch1:` descriptor encoding/checksum or the `XCRWCH01` `.watch` sidecar
 //! format breaks existing cold-treasury watch-only audit setups.
-//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::collections::BTreeSet;
 use std::fs;

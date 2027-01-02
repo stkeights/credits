@@ -23,14 +23,14 @@ Everything in this repository is free and open-source software, licensed under t
 This repository builds `xcr-gateway` and its workspace crates (`xcr-http-kit`,
 `xcr-tx-broadcaster`, `xcr-merchant-pos`, `xcr-http402`, `xcr-gateway`) with zero external
 crates.io dependencies (`Cargo.lock` contains only the gateway crates and the pinned workspace
-crates of [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) and
-[`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)). The loopback browser wallet lives in
-[`xcr-org/xcr-web-wallet`](https://github.com/xcr-org/xcr-web-wallet), the keyless network
-explorer in [`xcr-org/xcr-explorer`](https://github.com/xcr-org/xcr-explorer), and the Solidity
+crates of [`stkeights/credits-protocol`](https://github.com/stkeights/credits-protocol) and
+[`stkeights/credits`](https://github.com/stkeights/credits)). The loopback browser wallet lives in
+[`stkeights/credits`](https://github.com/stkeights/credits), the keyless network
+explorer in [`stkeights/credits`](https://github.com/stkeights/credits), and the Solidity
 atomic-swap contract and its Node.js test tooling in
-[`xcr-org/xcr-evm-swaps`](https://github.com/xcr-org/xcr-evm-swaps).
+[`stkeights/credits`](https://github.com/stkeights/credits).
 Third-party UI and platform libraries used by Credits Desktop and Credits Mobile are documented in
-[`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop),
-[`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios),
-[`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android), and
-[`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui).
+[`stkeights/credits`](https://github.com/stkeights/credits),
+[`stkeights/credits`](https://github.com/stkeights/credits),
+[`stkeights/credits`](https://github.com/stkeights/credits), and
+[`stkeights/credits`](https://github.com/stkeights/credits).

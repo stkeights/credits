@@ -8,7 +8,7 @@
 //!
 //! Changing `XCR-402-Stream` challenge attributes, stream-terms encoding, or channel-open /
 //! voucher wire schemas breaks deployed metered-streaming buyers and gateways.
-//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use xcr_crypto::{PublicKey, SignatureScheme};
 use xcr_http_kit::{json_escape, parse_http_url};

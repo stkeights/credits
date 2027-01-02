@@ -78,7 +78,7 @@
 //! Changing Android Keystore key aliases (`credits-secure-store-v2` / `credits-secure-store`),
 //! AES-256-GCM wrapped-file layout, or migration logic locks existing local Android installs
 //! (24-word recovery phrase restore still works).
-//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;

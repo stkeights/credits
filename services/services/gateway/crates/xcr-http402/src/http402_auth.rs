@@ -8,7 +8,7 @@
 //!
 //! Changing the `XCR-402` `WWW-Authenticate` / `Authorization` header syntax, JSON body fields,
 //! or stateless MAC input format breaks deployed HTTP 402 clients and gateways.
-//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 

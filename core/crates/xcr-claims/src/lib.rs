@@ -439,7 +439,7 @@ fn block_around(lines: &[&str], at: usize) -> String {
 /// Where the protocol documents live.
 ///
 /// A tree that still has `docs/CLAIMS.md` (the temporary fixtures included) is its own document
-/// root. A code checkout does not keep a second copy: it reads `xcr-org/.github` from
+/// root. A code checkout does not keep a second copy: it reads `stkeights/credits` from
 /// `XCR_ORG_DOCS`, or from a sibling or ancestor `.github` directory that has `profile/` and the
 /// ledger. Fixture directories have no `Cargo.toml`, so the search stays inside them.
 pub fn document_root(code_root: &Path) -> PathBuf {
@@ -584,11 +584,11 @@ fn immutable_root(root: &Path) -> Option<PathBuf> {
                         "source = \"git+https://github.com/stkeights/credits-protocol.git",
                     )
                     .or_else(|| {
-                        l.strip_prefix("source = \"git+https://github.com/xcr-org/xcr-protocol.git")
+                        l.strip_prefix("source = \"git+https://github.com/stkeights/credits-protocol.git")
                     })
                     .or_else(|| {
                         l.strip_prefix(
-                            "source = \"git+https://github.com/xcr-org/xcr-immutable.git",
+                            "source = \"git+https://github.com/stkeights/credits-protocol.git",
                         )
                     })?;
                 let (_, sha) = s.trim_end_matches('"').rsplit_once('#')?;

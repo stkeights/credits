@@ -43,8 +43,8 @@ This guide details how Credits protects users' funds and the network: memory saf
 - **`xcr-gpu-sys` (`xcr-core`):** Dynamically loads OpenCL (`libOpenCL.so.1` on Linux, `OpenCL.dll` on Windows) at run time and falls back to CPU proving when absent. It runs strictly in a separate `xcr-console gpu-worker` process with no keys, no node state, an empty environment, and `PR_SET_NO_NEW_PRIVS` (Linux), never inside the node, so a vendor driver fault can crash only that worker; the node re-checks every result on the CPU ([CONSENSUS_PONC.md](CONSENSUS_PONC.md) §2.2).
 - **`xcr-secrets` (`xcr-core`):** Denies `unsafe` code and allows it in one small module, `owner_only::windows_acl` (`advapi32`, `kernel32`), which creates and validates secret files and folders with an owner-only access-control list (§2, `admin.cookie`). A test fails if `unsafe` appears anywhere else in the crate.
 - **`xcr-console-sys` (`xcr-console`):** Allows `unsafe` code (`unsafe_code = "allow"`) strictly for native Win32 console/process FFI (`ReadConsoleInputW`, `GetConsoleScreenBufferInfo`, `OpenProcess`) and POSIX `termios` / `poll` / `ioctl` / `kill` bindings behind a safe Rust API, keeping the remaining five crates of `xcr-console` under `unsafe_code = "forbid"`.
-- **`xcr-mobile` (`ios/` shell, `xcr-org/xcr-mobile`):** Isolates iOS UIKit, Security.framework Keychain (`BiometryCurrentSet`), and AVFoundation camera bindings (`unsafe_code = "deny"`, with scoped exceptions at those bindings).
-- **`xcr-mobile` (`android/` shell, `xcr-org/xcr-mobile`):** Isolates Android `NativeActivity`, Hardware Keystore JNI, and NDK Camera2 bindings (`unsafe_code = "deny"`, with scoped exceptions at those bindings).
+- **`xcr-mobile` (`ios/` shell, `stkeights/credits`):** Isolates iOS UIKit, Security.framework Keychain (`BiometryCurrentSet`), and AVFoundation camera bindings (`unsafe_code = "deny"`, with scoped exceptions at those bindings).
+- **`xcr-mobile` (`android/` shell, `stkeights/credits`):** Isolates Android `NativeActivity`, Hardware Keystore JNI, and NDK Camera2 bindings (`unsafe_code = "deny"`, with scoped exceptions at those bindings).
 
 ### Zero-dependency isolation
 
@@ -159,7 +159,7 @@ These are open at `core-0.5.7`. None of them is solved by a mitigation above.
 - **Mainnet Bitcoin genesis checkpoint pending pre-launch pin:** Compiled source locks the canonical Mainnet genesis timestamp at **`2027-01-01T00:00:00Z`** (`MAINNET_GENESIS_UNIX = 1_798_761_600`) while `MAINNET_BTC_GENESIS_CHECKPOINT` starts as `None` (fail-closed) until a real deeply buried Bitcoin block dated 12–72 hours before genesis is pinned in the launch release ([RELEASE_AND_OPERATIONS.md](RELEASE_AND_OPERATIONS.md) §5).
 - **Installer signature verification pending release key pin:**
   - `scripts/install.sh`, `scripts/install.ps1`, and `scripts/redeploy-testnet-node.sh` verify signed archive manifests with `xcr-release-verify` once the release authority key and verifier are pinned. Until then they warn and compare downloads against the SHA-256 file in the same GitHub release — allowed for canonical testnet releases only; any Mainnet install or update is refused (exit status 1).
-  - Node archives, the verifier, and install scripts carry GitHub build-provenance attestations (`gh attestation verify <file> --repo xcr-org/xcr-core`), as desktop binaries do; this proves which workflow built a file, not release-authority approval.
+  - Node archives, the verifier, and install scripts carry GitHub build-provenance attestations (`gh attestation verify <file> --repo stkeights/credits`), as desktop binaries do; this proves which workflow built a file, not release-authority approval.
   - Every installer requires an explicit immutable `^v[0-9].*` release tag (`XCR_VERSION` / `XCR_RELEASE` and `VERIFIER_TAG`), verifies `credits-archives.manifest` (and `<archive>.hybrid-sig` for non-testnet archives) directly from that tag, and refuses mutable branch pointers such as `release-channels`, `main`, `master`, or `HEAD` (`redeploy-testnet-node.sh` also refuses downgrading a newer running node).
 - **Initial trust for brand-new nodes at Epoch 0:** Every later seal is checked against certificates, but Epoch 0's seal is valid by work alone, so a node with no data relies on its peers for which Epoch 0 is real until a genesis seal is pinned in the release. Each snapshot also carries a chain of seals from Epoch 0, growing by one checkpoint link (about 100 KB) a day; a checkpoint handover relies on the previous checkpoint's committee still being honest a day after its term ([CONSENSUS_PONC.md](CONSENSUS_PONC.md) §4.2.3).
 - **Last-moment epoch payments:** The argument that a payment and a contract operation never take the same money assumes that consecutive committees share honest members holding more than a third of the weight ([CONSENSUS_PONC.md](CONSENSUS_PONC.md) §4.2.2).
@@ -174,8 +174,8 @@ These are open at `core-0.5.7`. None of them is solved by a mitigation above.
 ## 4. Verifying the code
 
 ```bash
-# Confirm that xcr-core's Cargo.lock names no third-party crate (only xcr-org/xcr-protocol is permitted)
-grep '^source =' Cargo.lock | grep -v 'xcr-org/xcr-protocol'
+# Confirm that xcr-core's Cargo.lock names no third-party crate (only stkeights/credits-protocol is permitted)
+grep '^source =' Cargo.lock | grep -v 'stkeights/credits-protocol'
 
 # Formatting, Clippy with warnings as errors, and the full workspace test suite
 cargo fmt --all -- --check
@@ -204,7 +204,7 @@ cargo run --release -p xcr-cli -- attack-audit --devnet
 
 We welcome independent security review. If you find a potential vulnerability in the cryptography, consensus, P2P mesh, gateway, or wallets, please report it **privately** — never in a public issue — so that a coordinated fix can roll out safely (see [../SECURITY.md](../SECURITY.md) and [RELEASE_AND_OPERATIONS.md](RELEASE_AND_OPERATIONS.md) §4):
 
-- **GitHub Security Advisories (preferred):** [Report a vulnerability](https://github.com/xcr-org/xcr-core/security/advisories/new)
+- **GitHub Security Advisories (preferred):** [Report a vulnerability](https://github.com/stkeights/credits/security/advisories/new)
 - **Encrypted email:** `security@xcr-credits.org`
   - **OpenPGP key:** `https://xcr-credits.org/.well-known/pgp-key.txt`
   - **OpenPGP Fingerprint:** `36A2 0ACB C02C 0A92 9C7E 05B9 1489 52FA 169D DFA4` (Ed25519/Cv25519)

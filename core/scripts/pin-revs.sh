@@ -50,9 +50,9 @@ pin_manifest_url() { # manifest url_re sha
     sha="$3"
     [ -n "$sha" ] || return 0
     sed -i.bak -E \
-        -e "s|(\{[^{}]*git = \"https://github\.com/xcr-org/${url_re}\.git\"[^{}]*)(rev|tag|branch) = \"[^\"]+\"|\1rev = \"${sha}\"|g" \
-        -e "s|(\{[^{}]*)(rev|tag|branch) = \"[^\"]+\"([^{}]*git = \"https://github\.com/xcr-org/${url_re}\.git\"[^{}]*\})|\1rev = \"${sha}\"\3|g" \
-        -e "/git = \"https:\/\/github\.com\/xcr-org\/${url_re}\.git\"/{ /rev = \"/! s|(git = \"https://github\.com/xcr-org/${url_re}\.git\")|\1, rev = \"${sha}\"|g; }" \
+        -e "s|(\{[^{}]*git = \"https://github\.com/stkeights/${url_re}\.git\"[^{}]*)(rev|tag|branch) = \"[^\"]+\"|\1rev = \"${sha}\"|g" \
+        -e "s|(\{[^{}]*)(rev|tag|branch) = \"[^\"]+\"([^{}]*git = \"https://github\.com/stkeights/${url_re}\.git\"[^{}]*\})|\1rev = \"${sha}\"\3|g" \
+        -e "/git = \"https:\/\/github\.com\/stkeights\/${url_re}\.git\"/{ /rev = \"/! s|(git = \"https://github\.com/stkeights/${url_re}\.git\")|\1, rev = \"${sha}\"|g; }" \
         "$manifest"
     rm -f "$manifest.bak"
 }
@@ -64,8 +64,7 @@ for repo in xcr-core xcr-apps xcr-services; do
         [ -e "$sub" ] || continue
         find "$sub" -maxdepth 5 -path '*/target/*' -prune -o -name Cargo.toml -print 2>/dev/null
     done | sort -u | while IFS= read -r manifest; do
-        pin_manifest_url "$manifest" "xcr-(protocol|immutable)" "$PROTO_SHA"
-        pin_manifest_url "$manifest" "xcr-core" "$CORE_SHA"
-        pin_manifest_url "$manifest" "xcr-services" "$SERVICES_SHA"
+        pin_manifest_url "$manifest" "credits-protocol" "$PROTO_SHA"
+        pin_manifest_url "$manifest" "credits" "$CORE_SHA"
     done
 done

@@ -44,7 +44,7 @@
 //!
 //! Zero L1 fork impact, but changing BIP-32/SLIP-0010 HMAC keys or derivation mechanics strands
 //! users' external-chain funds derived from their Credits recovery phrase.
-//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 #[cfg(any(feature = "solana", feature = "xrpl"))]
 pub use xcr_crypto::multichain_hd::SLIP10_ED25519_HMAC_KEY;

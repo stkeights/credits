@@ -38,12 +38,12 @@ Welcome to Credits. At launch, the published software is the unified node and te
 
 At launch you build **Credits Console** (`xcr-console`) from source — one unified terminal binary with zero third-party Rust dependencies combining the interactive **Wallet** tab, **Miner & Node** tab, background node daemon, and full headless server mode (`xcr-console peer`).
 
-**Prerequisites:** **Rust 1.100.0** (matching `rust-toolchain.toml`) and [`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console) (plus sibling checkouts of [`xcr-protocol`](https://github.com/xcr-org/xcr-protocol) and [`xcr-core`](https://github.com/xcr-org/xcr-core) if building offline with `enable-local-patch`).
+**Prerequisites:** **Rust 1.100.0** (matching `rust-toolchain.toml`) and [`stkeights/credits`](https://github.com/stkeights/credits) (plus sibling checkouts of [`xcr-protocol`](https://github.com/stkeights/credits-protocol) and [`xcr-core`](https://github.com/stkeights/credits) if building offline with `enable-local-patch`).
 
 **On Linux:**
 
 ```bash
-git clone https://github.com/xcr-org/xcr-console.git
+git clone https://github.com/stkeights/credits.git
 cd xcr-console
 sh install.sh
 ```
@@ -53,7 +53,7 @@ sh install.sh
 **On Windows (PowerShell):**
 
 ```powershell
-git clone https://github.com/xcr-org/xcr-console.git
+git clone https://github.com/stkeights/credits.git
 cd xcr-console
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
@@ -446,4 +446,4 @@ An estate seal lets your heirs claim what your Legacy plan leaves them, without 
 
 ---
 
-Thank you for trying Credits. If you have questions or suggestions, please open an issue on [GitHub](https://github.com/xcr-org/xcr-core/issues).
+Thank you for trying Credits. If you have questions or suggestions, please open an issue on [GitHub](https://github.com/stkeights/credits/issues).

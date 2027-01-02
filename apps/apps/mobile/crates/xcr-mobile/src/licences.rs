@@ -43,7 +43,7 @@
 use std::sync::OnceLock;
 
 /// Default source URL when running shared `xcr-mobile` unit tests standalone.
-pub const SOURCE_URL: &str = "https://github.com/xcr-org/xcr-apps";
+pub const SOURCE_URL: &str = "https://github.com/stkeights/credits";
 
 /// The project's Apache-2.0 licence text (see `LICENSE` and `LICENSING.md`).
 pub const APP_STORE_LICENCE: &str = include_str!("../assets/APACHE-2.0.txt");
@@ -54,7 +54,7 @@ static PLATFORM_SOURCE_URL: OnceLock<&'static str> = OnceLock::new();
 static PLATFORM_RAW_NOTICES: OnceLock<&'static str> = OnceLock::new();
 
 /// Installs the running platform app's source repository URL (normally
-/// `https://github.com/xcr-org/xcr-apps`) and its target-specific `licences.txt` before the
+/// `https://github.com/stkeights/credits`) and its target-specific `licences.txt` before the
 /// UI opens Settings → Open-source licences.
 pub fn install_platform_notices(source_url: &'static str, raw_notices: &'static str) {
     let _ = PLATFORM_SOURCE_URL.set(source_url);
@@ -283,7 +283,7 @@ SOFTWARE.";
                     skip_below = Some(depth);
                     continue;
                 }
-                // Workspace and git crates carry `(path)` or `(https://github.com/xcr-org/...)`.
+                // Workspace and git crates carry `(path)` or `(https://github.com/stkeights/...)`.
                 if pkg.contains('(') {
                     continue;
                 }

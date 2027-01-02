@@ -21,12 +21,12 @@ Everything in this repository is free and open-source software, licensed under t
 ## Third-party code
 
 This core repository builds with zero external Rust crates (`Cargo.lock` contains only the 25
-workspace crates and the 14 rules crates from [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol)).
+workspace crates and the 14 rules crates from [`stkeights/credits-protocol`](https://github.com/stkeights/credits-protocol)).
 Reference files and test vectors copied from other projects keep their own licences, as noted
-beside them (for example the [RPO reference files](https://github.com/xcr-org/xcr-protocol/blob/main/crates/proofs/xcr-stark/tests/vectors/rpo/README.md)).
+beside them (for example the [RPO reference files](https://github.com/stkeights/credits-protocol/blob/main/crates/proofs/xcr-stark/tests/vectors/rpo/README.md)).
 The brand-asset renderer in `assets/brand/render` is a separate workspace that uses the
 third-party `resvg` crate; it is not part of the Credits build. Third-party UI and platform
 libraries used by Credits Desktop and Credits Mobile are documented in
-[`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop),
-[`xcr-org/xcr-mobile`](https://github.com/xcr-org/xcr-mobile), and
-[`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui).
+[`stkeights/credits`](https://github.com/stkeights/credits),
+[`stkeights/credits`](https://github.com/stkeights/credits), and
+[`stkeights/credits`](https://github.com/stkeights/credits).

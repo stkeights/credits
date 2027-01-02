@@ -213,7 +213,7 @@ mod tests {
             PlatformTarget::WindowsX86_64,
             &win_bin,
             Some(
-                "https://github.com/xcr-org/xcr-credits/releases/download/v0.4.1/xcr-headless-node-win.exe"
+                "https://github.com/stkeights/credits/releases/download/v0.4.1/xcr-headless-node-win.exe"
                     .to_owned(),
             ),
         )

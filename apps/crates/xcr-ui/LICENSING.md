@@ -23,10 +23,10 @@ Everything in this repository is free and open-source software, licensed under t
 Unlike the zero-dependency rules and node repositories (`xcr-protocol` and `xcr-core`), this
 workspace links permissively licensed Rust UI, GPU, windowing, QR, and TLS crates (including
 `egui`, `egui-phosphor`, `wgpu`, `winit`, `rustls`, `rqrr`, and `arboard`) alongside
-[`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) and
-[`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core). Complete third-party notices and
+[`stkeights/credits-protocol`](https://github.com/stkeights/credits-protocol) and
+[`stkeights/credits`](https://github.com/stkeights/credits). Complete third-party notices and
 licence texts for the phone apps are bundled in
-[`xcr-org/xcr-mobile`](https://github.com/xcr-org/xcr-mobile) (shown in the apps under
+[`stkeights/credits`](https://github.com/stkeights/credits) (shown in the apps under
 **You › Settings › Open-source licences**). This workspace is checked by `cargo deny`
 (`deny.toml`). Embedded font licences are documented in
 [`crates/xcr-ui/assets/fonts/README.md`](crates/xcr-ui/assets/fonts/README.md).

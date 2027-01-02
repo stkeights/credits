@@ -54,7 +54,7 @@
 //! `UPDATE_MANIFEST_URLS`, pinned `ReleaseAuthority`, manifest verification, and the matching
 //! reproducible-builder trust list (`contrib/repro/builders/allowed_signers`) form the deployed
 //! upgrade trust anchor; breaking them strands installed desktop clients on old versions.
-//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::env;
 use std::fs;
@@ -74,10 +74,8 @@ pub const APP_GIT_SHA: &str = env!("XCR_DESKTOP_COMPUTED_GIT_SHA");
 pub const APP_FULL_VERSION: &str = env!("XCR_DESKTOP_FULL_VERSION");
 
 pub const UPDATE_MANIFEST_URLS: &[&str] = &[
-    "https://raw.githubusercontent.com/xcr-org/xcr-apps/desktop-binaries/desktop-update.manifest",
-    "https://github.com/xcr-org/xcr-apps/releases/latest/download/desktop-update.manifest",
-    "https://raw.githubusercontent.com/xcr-org/xcr-core/desktop-binaries/desktop-update.manifest",
-    "https://github.com/xcr-org/xcr-core/releases/latest/download/desktop-update.manifest",
+    "https://raw.githubusercontent.com/stkeights/credits/desktop-binaries/desktop-update.manifest",
+    "https://github.com/stkeights/credits/releases/latest/download/desktop-update.manifest",
 ];
 
 /// Alias for [`UPDATE_MANIFEST_URLS`].
@@ -192,7 +190,7 @@ pub fn release_authority_is_ready(authority: &ReleaseAuthority) -> bool {
 
 /// What the updater says when this build has no such authority: it checks nothing and installs
 /// nothing, with no fallback to an unsigned checksum.
-pub const NO_RELEASE_AUTHORITY: &str = "This version of Credits has no pinned authentication key and release key, so it can't check an updated version and installs none. Download the newest updated version from https://github.com/xcr-org/xcr-apps/releases.";
+pub const NO_RELEASE_AUTHORITY: &str = "This version of Credits has no pinned authentication key and release key, so it can't check an updated version and installs none. Download the newest updated version from https://github.com/stkeights/credits/releases.";
 
 /// The authority every update is checked under, or [`NO_RELEASE_AUTHORITY`] when
 /// [`release_authority_is_ready`] refuses the pinned one.
@@ -648,7 +646,7 @@ mod tests {
     use xcr_sdk::desktop_update::ReleaseProtocol;
 
     const SEED: [u8; 32] = [0x44; 32];
-    const BASE: &str = "https://github.com/xcr-org/xcr-apps/releases/download/desktop-0.5.300/";
+    const BASE: &str = "https://github.com/stkeights/credits/releases/download/desktop-0.5.300/";
 
     /// A release-sized payload that starts like `os`'s package.
     fn package(os: &str, fill: u8) -> Vec<u8> {
@@ -1052,7 +1050,7 @@ mod tests {
 
     #[test]
     fn manifest_selection_checks_all_candidates_and_picks_highest_verified_build() {
-        let url = "https://github.com/xcr-org/xcr-credits/releases/latest/download/xcr-desktop.exe";
+        let url = "https://github.com/stkeights/credits/releases/latest/download/xcr-desktop.exe";
         let exe = b"MZ\x90\x00-desktop-payload";
 
         let sign = |version: &str, build: u64, notes: &str| {

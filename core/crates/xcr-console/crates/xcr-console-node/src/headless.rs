@@ -7,7 +7,7 @@
 //! The `--self-check`, `--constitution-report`, `--shadow-replay`, and `--release-suite` CLI
 //! entrypoints delegate to `xcr-node` / `xcr_wire_protocol::update_abi` and are invoked by
 //! already-deployed nodes during self-update preflight; preserve their flags and exit contracts
-//! indefinitely. See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! indefinitely. See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::env;
 use std::fmt::Write as _;

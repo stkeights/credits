@@ -105,11 +105,11 @@ The governing rule is in [UPGRADES.md](UPGRADES.md) §11 (*Making the keys*), an
 2. Download its Linux archive and check it:
    ```bash
    TAG=vX.Y.Z-testnet
-   gh release download "$TAG" --repo xcr-org/xcr-core \
+   gh release download "$TAG" --repo stkeights/credits \
      --pattern "credits-$TAG-linux-x86_64.tar.gz" --pattern "credits-$TAG-linux-x86_64.tar.gz.sha256"
    sha256sum -c "credits-$TAG-linux-x86_64.tar.gz.sha256"
-   gh attestation verify "credits-$TAG-linux-x86_64.tar.gz" --repo xcr-org/xcr-core \
-     --signer-workflow xcr-org/xcr-core/.github/workflows/release.yml --source-ref "refs/tags/$TAG"
+   gh attestation verify "credits-$TAG-linux-x86_64.tar.gz" --repo stkeights/credits \
+     --signer-workflow stkeights/credits/.github/workflows/release.yml --source-ref "refs/tags/$TAG"
    tar -xzf "credits-$TAG-linux-x86_64.tar.gz"
    sha256sum "credits-$TAG-linux-x86_64/xcr-cli"
    ```
@@ -132,7 +132,7 @@ The launch key stays the founder's. A key custodian makes their own authenticati
    xcr-operator-keys authentication-key --public-key <those 66 hex characters>
    ```
    Pasting either half of the launch key stops the command. Their own remembered phrase plus that public key prints one line: `Authentication key :` followed by 66 hex characters starting `04`. They send that line back. That line is their authentication key in the release key (`release-policy --members`).
-3. Nothing is written to a file: typing their phrase again with the same `--public-key` rebuilds the exact same key deterministically (see [`xcr-keys/README.md`](https://github.com/xcr-org/xcr-keys/blob/main/README.md)). A key custodian who is in the room for §5.3 uses `xcr-cli release-keygen` there instead to create an encrypted USB wallet file.
+3. Nothing is written to a file: typing their phrase again with the same `--public-key` rebuilds the exact same key deterministically (see [`xcr-keys/README.md`](https://github.com/stkeights/credits/blob/main/README.md)). A key custodian who is in the room for §5.3 uses `xcr-cli release-keygen` there instead to create an encrypted USB wallet file.
 
 ## 5. The ceremony
 

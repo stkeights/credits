@@ -7,7 +7,7 @@
 //!
 //! Changing `XCRSEED1` / `XCRNKEY1` seed-file magics or byte layout breaks custodian key recovery
 //! and interoperability with `xcr-node`, `xcr-cli`, and pinned release/rotation tooling.
-//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::fs;
 use std::io::{self, Write};

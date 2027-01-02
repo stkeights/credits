@@ -35,7 +35,7 @@
 # POST-LAUNCH CHANGE IMPACT [UPGRADE-ABI-FROZEN]
 # Pinned release authority keys and xcr-release-verify tag/SHA-256 hash form the bootstrap trust
 # anchor for published installers; keep in lockstep with signed release manifests and key rotation
-# rules. See xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md.
+# rules. See stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md.
 
 # 1-Click Installer for Credits Desktop (Wallet & Automatic Background Earner)
 # Puts `xcr-desktop.exe` into `%LOCALAPPDATA%\Programs\Credits` and creates Desktop & Start Menu
@@ -49,7 +49,7 @@
 #
 # - A named updated version (`-ReleaseTag desktop-X.Y.N`, `$env:XCR_DESKTOP_TAG`, or the tag written into
 #   the copy of this script published with each updated version). Downloaded over HTTPS from
-#   https://github.com/xcr-org/xcr-apps/releases/download/<tag>/ and installed only if the
+#   https://github.com/stkeights/credits/releases/download/<tag>/ and installed only if the
 #   updated version's `desktop-update.manifest` is signed with the authentication key and the release key this script pins (a
 #   k-of-n release policy: Credits Desktop is one build for every network, so it takes the
 #   Mainnet rule), is for this tag, and signs the download's SHA-256. `xcr-release-verify.exe`, a
@@ -59,7 +59,7 @@
 #   GitHub CLI is signed in, the binary's build-provenance attestation is checked too. Never
 #   "the latest": the tag is always named.
 #
-#       irm https://github.com/xcr-org/xcr-apps/releases/download/<tag>/install-desktop.ps1 | iex
+#       irm https://github.com/stkeights/credits/releases/download/<tag>/install-desktop.ps1 | iex
 #
 # - Or, with no tag and run from a checkout of this repository, your own build of the sources
 #   (`cargo build --release --locked -p xcr-desktop`).
@@ -100,7 +100,7 @@ $ReleaseAuthorityKey = "047607a9f259aea2fb71c55a7bced469bc9e5cb5b6652e9126d7b39f
 $VerifierTag = ""
 $VerifierSha256 = ""
 
-$Repo = "xcr-org/xcr-apps"
+$Repo = "stkeights/credits"
 $ExeAsset = "xcr-desktop-windows-x86_64.exe"
 
 if ($ReleaseTag -eq "" -and $env:XCR_DESKTOP_TAG) { $ReleaseTag = $env:XCR_DESKTOP_TAG }
@@ -229,7 +229,7 @@ if ($ReleaseTag -ne "") {
 
     # 1. The verifier, checked against the SHA-256 pinned above.
     Write-Host "Downloading the release verifier (xcr-release-verify, xcr-core $VerifierTag)..." -ForegroundColor Cyan
-    $VerifierUrl = "https://github.com/xcr-org/xcr-core/releases/download/$VerifierTag/xcr-release-verify-windows-x86_64.exe"
+    $VerifierUrl = "https://github.com/stkeights/credits/releases/download/$VerifierTag/xcr-release-verify-windows-x86_64.exe"
     & $SystemCurl --proto "=https" --proto-redir "=https" --tlsv1.2 -fsSL --max-time 300 $VerifierUrl -o $Verifier
     if ($LASTEXITCODE -ne 0) { throw "Couldn't download xcr-release-verify from $VerifierUrl" }
     if ((Get-FileHash -Algorithm SHA256 -LiteralPath $Verifier).Hash.ToLowerInvariant() -cne $VerifierSha256) {

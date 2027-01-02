@@ -37,18 +37,18 @@ This runbook covers repository dependencies, non-coordinated vs. coordinated upd
 Credits is split across dedicated repositories. The rules layer, the node and the gateway build without third-party Rust crates, shared interface code is written once, and the iOS and Android bindings are kept apart from each other and from the desktop code:
 
 ```text
-xcr-org/xcr-protocol  (tag: protocol-X.Y.Z; 14 rules crates, no external crates in Cargo.lock)
- └──► xcr-org/xcr-core  (tag: core-X.Y.Z; 25 crates, no external third-party crates in Cargo.lock)
-       ├──► xcr-org/xcr-console        (6 crates; unified 40-FPS terminal wallet, compute/node & server; install.sh / install.ps1)
-       ├──► xcr-org/xcr-keys           (air-gapped custodian key utility: crates/xcr-operator-keys, no external crates)
-       ├──► xcr-org/xcr-gateway        (pins xcr-protocol & xcr-core; 5 headless HTTP/POS/402/relay crates; no crates.io crates)
-       │     ├──► xcr-org/xcr-web-wallet (loopback browser wallet UI & standalone sandbox; no crates.io crates)
-       │     └──► xcr-org/xcr-explorer   (keyless public network status & validator snapshotter; no crates.io crates)
-       ├──► xcr-org/xcr-evm-swaps      (immutable CreditAtomicSwap.sol & Hardhat test suite)
-       ├──► xcr-org/xcr-ui             (pins xcr-protocol & xcr-core; tag: ui-X.Y.Z; xcr-ui, xcr-multichain)
-       │     ├──► xcr-org/xcr-desktop  (pins xcr-protocol, xcr-core & xcr-ui; tag: desktop-X.Y.N)
-       │     └──► xcr-org/xcr-mobile   (pins xcr-ui; shared xcr-mobile engine plus native android/ and ios/ apps)
-       └──► xcr-org/xcr-websites       (checks its CLI, RPC, HTTP and SDK reference against xcr-protocol, xcr-core and xcr-gateway)
+stkeights/credits-protocol  (tag: protocol-X.Y.Z; 14 rules crates, no external crates in Cargo.lock)
+ └──► stkeights/credits  (tag: core-X.Y.Z; 25 crates, no external third-party crates in Cargo.lock)
+       ├──► stkeights/credits        (6 crates; unified 40-FPS terminal wallet, compute/node & server; install.sh / install.ps1)
+       ├──► stkeights/credits           (air-gapped custodian key utility: crates/xcr-operator-keys, no external crates)
+       ├──► stkeights/credits        (pins xcr-protocol & xcr-core; 5 headless HTTP/POS/402/relay crates; no crates.io crates)
+       │     ├──► stkeights/credits (loopback browser wallet UI & standalone sandbox; no crates.io crates)
+       │     └──► stkeights/credits   (keyless public network status & validator snapshotter; no crates.io crates)
+       ├──► stkeights/credits      (immutable CreditAtomicSwap.sol & Hardhat test suite)
+       ├──► stkeights/credits             (pins xcr-protocol & xcr-core; tag: ui-X.Y.Z; xcr-ui, xcr-multichain)
+       │     ├──► stkeights/credits  (pins xcr-protocol, xcr-core & xcr-ui; tag: desktop-X.Y.N)
+       │     └──► stkeights/credits   (pins xcr-ui; shared xcr-mobile engine plus native android/ and ios/ apps)
+       └──► stkeights/credits-websites       (checks its CLI, RPC, HTTP and SDK reference against xcr-protocol, xcr-core and xcr-gateway)
 ```
 
 **How a repository pins another.** Downstream `Cargo.toml` manifests (and `contrib/repro/xcr-immutable.rev` in `xcr-core`, or `contrib/repro/xcr-protocol.rev` and `contrib/repro/xcr-core.rev` in `xcr-console`) pin exact upstream Git commit `rev` hashes (updated across repositories via `scripts/pin-revs.sh` or `scripts/pin-revs.ps1`), alongside release tags (`protocol-X.Y.Z`, `core-X.Y.Z`, `ui-X.Y.Z`). During offline multi-repo development, `scripts/enable-local-patch.sh` (or `.ps1`) points Cargo at sibling checkouts without mutating committed `Cargo.toml` files.
@@ -62,7 +62,7 @@ Follow these steps for a release `X.Y.Z` that crosses repositories.
    2. Commit, push `main`, tag `protocol-X.Y.Z`, and run `scripts/pin-revs.sh` in `xcr-core` (updating `Cargo.toml`, `Cargo.lock` and `contrib/repro/xcr-immutable.rev`) and in `xcr-console` (updating `contrib/repro/xcr-protocol.rev` and `contrib/repro/xcr-core.rev`).
 1. **`xcr-core`**
    1. Set `[workspace.package] version = "X.Y.Z"` in `Cargo.toml` and add one to `BUILD_NUMBER`.
-   2. Confirm that `Cargo.lock` contains no third-party crate (`grep '^source =' Cargo.lock | grep -v 'xcr-org/xcr-protocol'`).
+   2. Confirm that `Cargo.lock` contains no third-party crate (`grep '^source =' Cargo.lock | grep -v 'stkeights/credits-protocol'`).
    3. Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`. Until the two values above are pinned, expect the two ignored readiness tests to fail.
    4. Commit, push `main`, and push the tag `core-X.Y.Z`. Downstream repositories pin this tag.
    5. To publish CLI binaries, also push a tag that starts with `v`. `.github/workflows/release.yml` runs only on `v*` tags. For any tag that does **not** match the strict canonical testnet regex `^v[0-9]+\.[0-9]+\.[0-9]+-testnet([.-][0-9A-Za-z]+)?$`, it runs the Mainnet readiness tests (`mainnet_bitcoin_genesis_checkpoint_is_pinned` and `official_release_authority_is_pinned`) and `cargo run --locked --offline -q -p xcr-claims -- report --require-launch` as hard gates before packaging. It publishes `credits-<tag>-<platform>.tar.gz`/`.zip` (with `xcr-cli` and docs) to a GitHub Release, each with a `.sha256` file, and the verifier `xcr-release-verify-<platform>` the install scripts use.
@@ -96,7 +96,7 @@ Until the windowed desktop release step arrives (after the text-app launch), `xc
 > [!NOTE]
 > **What each check proves.**
 > - **Manifest & signature gate:** `install-desktop.sh` and `install-desktop.ps1` pin the release authority and `xcr-release-verify` SHA-256 from an `xcr-core` release, and install only if `xcr-release-verify --desktop-update --mainnet` accepts `desktop-update.manifest` (valid classical + quantum-safe `04…`/`05…` signatures, matching tag, and matching download SHA-256). There is no fallback to `SHA256SUMS.txt`.
-> - **Provenance attestation:** Where `gh` is signed in, installers also verify the `xcr-org/xcr-desktop` release workflow attestation (`XCR_REQUIRE_ATTESTATION=1` / `-RequireAttestation` makes this mandatory).
+> - **Provenance attestation:** Where `gh` is signed in, installers also verify the `stkeights/credits` release workflow attestation (`XCR_REQUIRE_ATTESTATION=1` / `-RequireAttestation` makes this mandatory).
 > - **In-app updater:** An installed app accepts an update only under its compiled-in non-placeholder `update_release_authority` (`updater.rs`); while `OFFICIAL_RELEASE_AUTHORITY_KEY_HEX` is empty, it checks and installs nothing.
 
 ### Windows code signing
@@ -110,7 +110,7 @@ Release Windows binaries (`xcr-cli.exe` and `xcr-release-verify.exe` in `xcr-cor
 To set up Windows code signing once:
 
 1. **Azure.** Register `Microsoft.CodeSigning` on the subscription, create an Artifact Signing account, note its regional endpoint (`https://<region>.codesigning.azure.net/`), complete public-trust identity validation, and create a **Public Trust** certificate profile.
-2. **Entra application.** Create an app registration (e.g. `xcr-release-signing`) with no client secret. Under **Certificates & secrets → Federated credentials**, add one credential per repository (`xcr-core`, `xcr-console`, `xcr-desktop`) for organisation `xcr-org`, scenario *GitHub Actions deploying Azure resources*, entity type *Environment*, environment `release-signing`.
+2. **Entra application.** Create an app registration (e.g. `xcr-release-signing`) with no client secret. Under **Certificates & secrets → Federated credentials**, add one credential per repository (`xcr-core`, `xcr-console`, `xcr-desktop`) for organisation `stkeights`, scenario *GitHub Actions deploying Azure resources*, entity type *Environment*, environment `release-signing`.
 3. **Role.** On the Artifact Signing account (**Access control (IAM)**), grant that application **Artifact Signing Certificate Profile Signer**.
 4. **GitHub.** In `xcr-core`, `xcr-console`, and `xcr-desktop`, create environment `release-signing` under **Settings → Environments** restricted to tag rules `v*` (`xcr-core`/`xcr-console`) or `desktop-*` (`xcr-desktop`). Add secrets `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` and variables `ARTIFACT_SIGNING_ENDPOINT`, `ARTIFACT_SIGNING_ACCOUNT`, `ARTIFACT_SIGNING_PROFILE`.
 
@@ -125,8 +125,8 @@ The next release tag signs its Windows files and verifies each signature and tim
 ### Signed release archives
 
 Each release attaches `credits-archives.manifest` (`XCR_ARCHIVES_V1`, `crates/xcr-release/src/archive_manifest.rs`) and detached `<archive>.hybrid-sig` files directly to the GitHub Release, naming the tag, channel (`testnet` only for `^v[0-9]+\.[0-9]+\.[0-9]+-testnet([.-][0-9A-Za-z]+)?$`, `mainnet` otherwise), and per-target SHA-256 hashes:
-- `--core` (`xcr-org/xcr-core`): `linux-x86_64`, `windows-x86_64` (checked by `scripts/install.sh` and `scripts/install.ps1`).
-- `--console` (`xcr-org/xcr-console`): `node-linux-x86_64`, `node-linux-aarch64`, `node-windows-x86_64`, and `node-macos-arm64` (checked by `scripts/redeploy-testnet-node.sh`).
+- `--core` (`stkeights/credits`): `linux-x86_64`, `windows-x86_64` (checked by `scripts/install.sh` and `scripts/install.ps1`).
+- `--console` (`stkeights/credits`): `node-linux-x86_64`, `node-linux-aarch64`, `node-windows-x86_64`, and `node-macos-arm64` (checked by `scripts/redeploy-testnet-node.sh`).
 
 Both the pinned classical authentication key and the quantum-safe release key (solo hybrid launch key `04…` or `k`-of-`n` `HybridMultisig` policy `05…`) must sign the manifest.
 
@@ -182,7 +182,7 @@ Both the pinned classical authentication key and the quantum-safe release key (s
 ## 2. Repository and CI invariants
 
 1. **No external crates in the rules, node or gateway.**
-   - `xcr-protocol/Cargo.lock` must contain no `source =` line, `xcr-core/Cargo.lock` only `xcr-org/xcr-protocol`, and `xcr-gateway/Cargo.lock` no `registry+` entry (its only sources are `xcr-protocol` and `xcr-core`). For `xcr-core`, the CI job `supply-chain` runs `cargo deny check` with `deny.toml`, which refuses any crate from a registry or an unlisted Git repository and any workspace crate not under Apache-2.0. For `xcr-gateway` it is a release step (§1) and can be checked by hand (`rg "registry+" Cargo.lock`).
+   - `xcr-protocol/Cargo.lock` must contain no `source =` line, `xcr-core/Cargo.lock` only `stkeights/credits-protocol`, and `xcr-gateway/Cargo.lock` no `registry+` entry (its only sources are `xcr-protocol` and `xcr-core`). For `xcr-core`, the CI job `supply-chain` runs `cargo deny check` with `deny.toml`, which refuses any crate from a registry or an unlisted Git repository and any workspace crate not under Apache-2.0. For `xcr-gateway` it is a release step (§1) and can be checked by hand (`rg "registry+" Cargo.lock`).
    - `xcr-protocol`, `xcr-core`, `xcr-console`, and `xcr-keys` all set `unsafe_code = "forbid"` at the workspace level (`[workspace.lints.rust]` in `Cargo.toml`). Six protocol/core/console crates opt out or scope `unsafe` to call OS or SIMD interfaces: `xcr-csprng` in `xcr-protocol` (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix, and the volatile writes that wipe secrets from memory), `xcr-net-socket` in `xcr-core` (`unsafe_code = "deny"` with 3 scoped dual-stack UDP socket setup modules), `xcr-crypto-simd` in `xcr-core` (`unsafe_code = "deny"` with 2 scoped `x86_64` and `aarch64` `core::arch` SIMD intrinsic modules implementing `CryptoBackend`), `xcr-gpu-sys` in `xcr-core` (optional OpenCL via `libOpenCL.so.1` on Linux and `OpenCL.dll` on Windows), `xcr-secrets` in `xcr-core` (`unsafe_code = "deny"` and allowed on one module only, `owner_only::windows_acl`, for owner-only access-control lists on Windows; a test checks that no other file in the crate uses `unsafe`), and `xcr-console-sys` in `xcr-console` (`unsafe_code = "allow"`, Win32 console/process FFI and POSIX `termios`/`poll`/`ioctl`/`kill` behind safe APIs). Mobile platform bindings live in `xcr-mobile` (`ios/` UIKit, Keychain, AVFoundation; `android/` JNI, Keystore, NDK Camera2).
 2. **Bundled open-source licence notices (`cargo fetch`, not `cargo update`).**
    - `xcr-mobile` (including `ios/` and `android/`) has `tests/licence_notices.rs` (`bundled_notices_match_*`), which checks `assets/licences.txt` against `Cargo.lock` on every `cargo test`.

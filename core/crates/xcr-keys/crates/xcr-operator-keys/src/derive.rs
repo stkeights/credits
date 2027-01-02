@@ -22,7 +22,7 @@
 //!
 //! Changing Argon2id parameters (`PHRASE_KDF`), `ROOT_SALT`, domain tags, SHA-512 pre-hash, or
 //! `search_mark` prevents custodians from regenerating pinned release, rotation, and operator keys.
-//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 pub use xcr_crypto::operator_keys::{derive_authentication, derive_classical, derive_enroll};
 

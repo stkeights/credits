@@ -44,7 +44,7 @@ Credits for macOS is not released. `.github/workflows/ci.yml` compiles and tests
 
 What the installers check before they install anything:
 
-- The release's `desktop-update.manifest` matches the authentication key and the release key the installer pins (made at the key ceremony: `xcr-org/.github` [`docs/KEY_CEREMONY.md`](https://github.com/xcr-org/.github/blob/main/docs/KEY_CEREMONY.md)), is for the tag you asked for, and carries the download's SHA-256. The check is made by `xcr-release-verify` from an xcr-core release, which the installer downloads and checks against the SHA-256 it pins. There is no fallback to an unchecked checksum: an installer that doesn't pin a release key and a verifier installs nothing. `scripts/test-install-desktop.sh` (run by CI) shows an approved release installing and everything else refused.
+- The release's `desktop-update.manifest` matches the authentication key and the release key the installer pins (made at the key ceremony: `stkeights/credits` [`docs/KEY_CEREMONY.md`](https://github.com/stkeights/credits/blob/main/docs/KEY_CEREMONY.md)), is for the tag you asked for, and carries the download's SHA-256. The check is made by `xcr-release-verify` from an xcr-core release, which the installer downloads and checks against the SHA-256 it pins. There is no fallback to an unchecked checksum: an installer that doesn't pin a release key and a verifier installs nothing. `scripts/test-install-desktop.sh` (run by CI) shows an approved release installing and everything else refused.
 - If the GitHub CLI is installed and signed in, the installer verifies the binary's build-provenance attestation. To make this check mandatory, pass `-RequireAttestation` (PowerShell, when you run a downloaded copy of the script) or set `XCR_REQUIRE_ATTESTATION=1` (shell).
 
 The Windows installer puts `xcr-desktop.exe` and `xcr-cli.exe` in `%LOCALAPPDATA%\Programs\Credits`, adds that folder to your user PATH, adds Desktop and Start Menu shortcuts, and has `xcr:` payment links open in Credits (for you only, without administrator rights). On Linux the shell installer puts `xcr-desktop` and `xcr-cli` in `~/.local/bin`, and adds a desktop entry that puts Credits in the applications menu and opens `xcr:` payment links with it. Set `XCR_INSTALL_DIR` to use another folder than `~/.local/bin`. The shell installer tells you if that folder is not on your PATH. To leave payment links to whatever opens them now, pass `-NoLinks` (PowerShell) or set `XCR_OPEN_LINKS=0` (shell); see [Payment links](#payment-links).
@@ -80,7 +80,7 @@ If you built Credits from source, run it with the link instead (`cargo run --rel
 
 ## Command line tool
 
-Every release includes `xcr-cli`, the Credits command line tool from [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core). It is built in the same release run, from the same `Cargo.lock`, so it is exactly the xcr-core that the app uses. Open a new terminal after installing and run `xcr-cli` to list its commands, for example:
+Every release includes `xcr-cli`, the Credits command line tool from [`stkeights/credits`](https://github.com/stkeights/credits). It is built in the same release run, from the same `Cargo.lock`, so it is exactly the xcr-core that the app uses. Open a new terminal after installing and run `xcr-cli` to list its commands, for example:
 
 ```bash
 xcr-cli --version
@@ -140,7 +140,7 @@ cargo deny check advisories bans licenses sources
 
 `.github/workflows/ci.yml` runs these checks on Linux, Windows and macOS.
 
-- **Dependency pins:** `crates/xcr-desktop/Cargo.toml` pins [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol), [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) and [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui) by commit `rev`. After you change a pin, run `cargo fetch` so that `Cargo.lock` follows.
+- **Dependency pins:** `crates/xcr-desktop/Cargo.toml` pins [`stkeights/credits-protocol`](https://github.com/stkeights/credits-protocol), [`stkeights/credits`](https://github.com/stkeights/credits) and [`stkeights/credits`](https://github.com/stkeights/credits) by commit `rev`. After you change a pin, run `cargo fetch` so that `Cargo.lock` follows.
 - **Build number:** `BUILD_NUMBER` is the sequential desktop build. It is compiled into the version that the app shows, and the updater compares it with the build number of a release.
 
 ## Updates and security
@@ -152,15 +152,15 @@ cargo deny check advisories bans licenses sources
 - **Secrets in memory:** seeds and recovery-phrase buffers are held in `ZeroizingSeed` and wiped when dropped.
 - **Embedded node:** the app stops its background node with the node's authenticated local shutdown request (`xcr_wallet::cli_shutdown_daemon`).
 - **Network transport:** downloads made through the system `curl` (updates, and the Bitcoin and Litecoin checks for atomic swaps) are restricted to HTTPS with TLS 1.2 or later. Other assets uses `rustls`. `deny.toml` bans OpenSSL from the dependency tree.
-- **Audit posture & cryptography disclosure:** Credits Desktop has **not yet undergone an independent third-party security audit**; all core Credits cryptography (`xcr-crypto`, `xcr-bulletproofs`, `xcr-stark`, `xcr-ponc`) is hand-rolled, zero-third-party-dependency safe Rust verified against RFC/NIST CAVP test vectors and internal verification suites. Do not treat pre-audit builds as audited software, and report any security issue privately through [GitHub Security Advisories](https://github.com/xcr-org/xcr-core/security/advisories/new).
+- **Audit posture & cryptography disclosure:** Credits Desktop has **not yet undergone an independent third-party security audit**; all core Credits cryptography (`xcr-crypto`, `xcr-bulletproofs`, `xcr-stark`, `xcr-ponc`) is hand-rolled, zero-third-party-dependency safe Rust verified against RFC/NIST CAVP test vectors and internal verification suites. Do not treat pre-audit builds as audited software, and report any security issue privately through [GitHub Security Advisories](https://github.com/stkeights/credits/security/advisories/new).
 
 ## Release
 
 Release binaries are built in the locked reproducible environment (`contrib/repro/`, embedding dependency SBOMs via `cargo-auditable` for signed release executables), never ad-hoc on a developer machine, and the signing keys are never in CI. Today `.github/workflows/ci.yml` runs workspace verification, `cargo-deny`, and `scripts/test-install-desktop.sh`; dedicated `.github/workflows/release.yml` and `.github/workflows/reproducible.yml` pipelines will be enabled before the first post-launch `desktop-X.Y.N` release is cut.
 
 1. Run `scripts\publish-desktop-release.ps1 -BumpBuild`. It adds one to `BUILD_NUMBER` and prints the next commands. Commit the change, push `main`, then push the tag `desktop-<major>.<minor>.<BUILD_NUMBER>`.
-2. The release build checks that the tag matches `Cargo.toml` and `BUILD_NUMBER`, that the build number is higher than every published release, and that the app pins the real release keys. It builds the Windows and Linux binaries and `xcr-cli` from the tagged commit in the locked environment of `contrib/repro/`, so anyone can rebuild the same bytes ([docs/REPRODUCIBLE_BUILDS.md](docs/REPRODUCIBLE_BUILDS.md)), puts `xcr-cli` inside each executable (and checks that each one installs it), checks that signing added nothing but a signature, signs the Windows executable with the project's Authenticode certificate in Azure Artifact Signing, attests every file's build provenance, and stages a **draft** GitHub Release with them, `SHA256SUMS.txt` and the two installers fixed to that tag. Until signing is set up (`xcr-org/.github` [`docs/RELEASE_AND_OPERATIONS.md`](https://github.com/xcr-org/.github/blob/main/docs/RELEASE_AND_OPERATIONS.md), *Windows code signing*), the Windows executable is staged unsigned with a warning.
-3. The holder of the pinned authentication key runs `scripts\publish-desktop-release.ps1 -ReleaseTag <tag> -Policy <xcrmsig1_...>`. Three keyholders each approve the manifest on their own offline machine and send one line back. The same script, with `-AuthorisationKeys` those three lines, publishes it. The steps are in `xcr-org/.github` [KEY_CEREMONY.md](https://github.com/xcr-org/.github/blob/main/docs/KEY_CEREMONY.md) §7. The script:
+2. The release build checks that the tag matches `Cargo.toml` and `BUILD_NUMBER`, that the build number is higher than every published release, and that the app pins the real release keys. It builds the Windows and Linux binaries and `xcr-cli` from the tagged commit in the locked environment of `contrib/repro/`, so anyone can rebuild the same bytes ([docs/REPRODUCIBLE_BUILDS.md](docs/REPRODUCIBLE_BUILDS.md)), puts `xcr-cli` inside each executable (and checks that each one installs it), checks that signing added nothing but a signature, signs the Windows executable with the project's Authenticode certificate in Azure Artifact Signing, attests every file's build provenance, and stages a **draft** GitHub Release with them, `SHA256SUMS.txt` and the two installers fixed to that tag. Until signing is set up (`stkeights/credits` [`docs/RELEASE_AND_OPERATIONS.md`](https://github.com/stkeights/credits/blob/main/docs/RELEASE_AND_OPERATIONS.md), *Windows code signing*), the Windows executable is staged unsigned with a warning.
+3. The holder of the pinned authentication key runs `scripts\publish-desktop-release.ps1 -ReleaseTag <tag> -Policy <xcrmsig1_...>`. Three keyholders each approve the manifest on their own offline machine and send one line back. The same script, with `-AuthorisationKeys` those three lines, publishes it. The steps are in `stkeights/credits` [KEY_CEREMONY.md](https://github.com/stkeights/credits/blob/main/docs/KEY_CEREMONY.md) §7. The script:
    1. downloads the draft's files and checks them against `SHA256SUMS.txt` and their build-provenance attestations, and then that a fault-tolerant quorum of independent builders (`K(N) = min(3, floor((N + 1) / 2))` over the `N` builders listed in `contrib/repro/builders/allowed_signers`) reproduced them (their signed `SHA256SUMS` on the `build-attestations` branch must agree with both apps, the Windows one compared without its Authenticode signature). It signs nothing otherwise;
    2. signs one `desktop-update.manifest` with an entry (address and SHA-256) for each of Windows and Linux (`xcr-cli release-sign --policy --artifact`, from xcr-core `main`), and, once the keyholders have signed it, verifies every file against it the way an installed app does (`xcr-cli release-verify --target`);
    3. attaches the manifest to the release and publishes it;
@@ -170,35 +170,35 @@ To verify a downloaded binary yourself:
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-gh attestation verify <file> --repo xcr-org/xcr-desktop
+gh attestation verify <file> --repo stkeights/credits
 xcr-cli release-verify desktop-update.manifest <file>
 ```
 
 ## Documentation
 
 - [`docs/REPRODUCIBLE_BUILDS.md`](docs/REPRODUCIBLE_BUILDS.md): how to rebuild a release byte for byte, sign your result as a builder, and check a release.
-- [`docs/DESIGN.md`](docs/DESIGN.md): the design system that the apps and websites share. The master copy is in [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui/blob/main/docs/DESIGN.md).
+- [`docs/DESIGN.md`](docs/DESIGN.md): the design system that the apps and websites share. The master copy is in [`stkeights/credits`](https://github.com/stkeights/credits/blob/main/docs/DESIGN.md).
 
 ## Related repositories
 
 | Repository | Contents |
 | :--- | :--- |
-| [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) | Sealed consensus, cryptography, zero-knowledge, STARK, PoNC and wire-protocol rules crates |
-| [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) | Runtime node library (`xcr-node`), command-line wallet (`xcr-cli`), wallet SDK (`xcr-sdk`), release verifier (`xcr-release`) and protocol specifications |
-| [`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway) | Self-hosted headless merchant gateway (`xcr-gateway`): checkout, `HTTP 402` payment and reverse-proxy endpoints, metered streams, `/mcp` agent allowances and keyless transaction relay |
-| [`xcr-org/xcr-web-wallet`](https://github.com/xcr-org/xcr-web-wallet) | Loopback browser wallet UI (`xcr-web-wallet`), `<xcr-micropass>` popup and standalone practice-chain sandbox |
-| [`xcr-org/xcr-explorer`](https://github.com/xcr-org/xcr-explorer) | Keyless read-only public network explorer and `--snapshot` emitter (`xcr-explorer`) |
-| [`xcr-org/xcr-evm-swaps`](https://github.com/xcr-org/xcr-evm-swaps) | Ownerless Solidity SHA-256 HTLC atomic-swap contract (`CreditAtomicSwap.sol`) |
-| [`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console) | Unified zero-third-party-dependency 40-FPS terminal wallet, miner and server node (`xcr-console`), with `install.sh` and `install.ps1` installers |
-| [`xcr-org/xcr-keys`](https://github.com/xcr-org/xcr-keys) | Phrase-stretched launch and keyholder ceremony tool (`xcr-keys`) |
-| [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui) | Shared design system (`xcr-ui`) and Bitcoin/Litecoin library (`xcr-multichain`) |
-| [`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop) (this repository) | Credits Desktop (`xcr-desktop`) for Linux and Windows (post-launch; macOS later), and its signed update manifests |
-| [`xcr-org/xcr-mobile`](https://github.com/xcr-org/xcr-mobile) | Shared phone engine (`xcr-mobile`) plus Android (`xcr-android`) and iOS (`xcr-ios`) workspaces, post-launch |
-| [`xcr-org/xcr-websites`](https://github.com/xcr-org/xcr-websites) | The Credits websites (`xcr-credits.com`, `.org`, `.dev`, `.net`) and brand kit |
+| [`stkeights/credits-protocol`](https://github.com/stkeights/credits-protocol) | Sealed consensus, cryptography, zero-knowledge, STARK, PoNC and wire-protocol rules crates |
+| [`stkeights/credits`](https://github.com/stkeights/credits) | Runtime node library (`xcr-node`), command-line wallet (`xcr-cli`), wallet SDK (`xcr-sdk`), release verifier (`xcr-release`) and protocol specifications |
+| [`stkeights/credits`](https://github.com/stkeights/credits) | Self-hosted headless merchant gateway (`xcr-gateway`): checkout, `HTTP 402` payment and reverse-proxy endpoints, metered streams, `/mcp` agent allowances and keyless transaction relay |
+| [`stkeights/credits`](https://github.com/stkeights/credits) | Loopback browser wallet UI (`xcr-web-wallet`), `<xcr-micropass>` popup and standalone practice-chain sandbox |
+| [`stkeights/credits`](https://github.com/stkeights/credits) | Keyless read-only public network explorer and `--snapshot` emitter (`xcr-explorer`) |
+| [`stkeights/credits`](https://github.com/stkeights/credits) | Ownerless Solidity SHA-256 HTLC atomic-swap contract (`CreditAtomicSwap.sol`) |
+| [`stkeights/credits`](https://github.com/stkeights/credits) | Unified zero-third-party-dependency 40-FPS terminal wallet, miner and server node (`xcr-console`), with `install.sh` and `install.ps1` installers |
+| [`stkeights/credits`](https://github.com/stkeights/credits) | Phrase-stretched launch and keyholder ceremony tool (`xcr-keys`) |
+| [`stkeights/credits`](https://github.com/stkeights/credits) | Shared design system (`xcr-ui`) and Bitcoin/Litecoin library (`xcr-multichain`) |
+| [`stkeights/credits`](https://github.com/stkeights/credits) (this repository) | Credits Desktop (`xcr-desktop`) for Linux and Windows (post-launch; macOS later), and its signed update manifests |
+| [`stkeights/credits`](https://github.com/stkeights/credits) | Shared phone engine (`xcr-mobile`) plus Android (`xcr-android`) and iOS (`xcr-ios`) workspaces, post-launch |
+| [`stkeights/credits-websites`](https://github.com/stkeights/credits-websites) | The Credits websites (`xcr-credits.com`, `.org`, `.dev`, `.net`) and brand kit |
 
 ## Contributing
 
-Pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md) and the project's [governance and release process](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md). Please report security issues privately through [GitHub Security Advisories](https://github.com/xcr-org/xcr-core/security/advisories/new).
+Pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md) and the project's [governance and release process](https://github.com/stkeights/credits/blob/main/docs/GOVERNANCE.md). Please report security issues privately through [GitHub Security Advisories](https://github.com/stkeights/credits/security/advisories/new).
 
 ## Licence
 

@@ -8,7 +8,7 @@
 //!
 //! Changing the `xcr-checkout-intent.v1.*` HMAC-SHA256 message format or query parameters breaks
 //! existing merchant servers and checkout pay-button integrations.
-//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 pub use xcr_contracts::gateway_interop::{
     CheckoutIntent, MAX_CHECKOUT_INTENT_SECS, sign_checkout_intent,

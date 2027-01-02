@@ -8,7 +8,7 @@
 //!
 //! Changing the `X-XCR-Signature` header format (`t=...,v1=...`), HMAC-SHA256 signing string, or
 //! webhook JSON payload schema breaks existing merchant webhook receivers.
-//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};

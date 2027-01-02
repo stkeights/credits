@@ -40,7 +40,7 @@
 //!
 //! Zero L1 fork impact, but changing `XCRXSTA1` encrypted state keys/format or persisted store
 //! encoding breaks existing wallets' encrypted multichain state and in-flight payment records.
-//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::collections::BTreeMap;
 use std::fs;

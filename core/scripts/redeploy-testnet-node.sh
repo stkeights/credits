@@ -37,7 +37,7 @@
 #
 # Run on the server, as the user that owns the node. Take the copy of this script from a release
 # tag, read it, then run it (README.md):
-#   curl --proto '=https' --tlsv1.2 -fsSLO https://raw.githubusercontent.com/xcr-org/xcr-core/<tag>/scripts/redeploy-testnet-node.sh
+#   curl --proto '=https' --tlsv1.2 -fsSLO https://raw.githubusercontent.com/stkeights/credits/<tag>/scripts/redeploy-testnet-node.sh
 #   XCR_RELEASE=<tag> sh redeploy-testnet-node.sh
 #
 # What it does:
@@ -65,7 +65,7 @@
 # as that service from then on.
 #
 # What the download check proves. Each updated version has a signed archive manifest (XCR_ARCHIVES_V1),
-# signed and attached to the xcr-org/xcr-console release by `scripts/publish-node-release.sh --console <tag>`:
+# signed and attached to the stkeights/credits release by `scripts/publish-node-release.sh --console <tag>`:
 # every archive's name and SHA-256, the tag and the channel, approved with the authentication key and the release key (a
 # classical and a quantum-safe signature). The release tag and VERIFIER_TAG are immutable (^v[0-9].*);
 # main, master, and HEAD are refused, and this script does not read a channel manifest off a branch.

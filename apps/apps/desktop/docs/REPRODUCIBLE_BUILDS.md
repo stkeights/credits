@@ -4,8 +4,8 @@
 
 Credits Desktop is built the way xcr-core is: in a locked environment that gives the same bytes
 on any machine, checked by independent builders before the release keys sign anything. The
-method, what is pinned and why, is in `xcr-org/.github`
-[`docs/REPRODUCIBLE_BUILDS.md`](https://github.com/xcr-org/.github/blob/main/docs/REPRODUCIBLE_BUILDS.md).
+method, what is pinned and why, is in `stkeights/credits`
+[`docs/REPRODUCIBLE_BUILDS.md`](https://github.com/stkeights/credits/blob/main/docs/REPRODUCIBLE_BUILDS.md).
 This page lists what differs for the app.
 
 ## What is reproduced
@@ -28,7 +28,7 @@ Crates are downloaded during the build and checked against the hashes in `Cargo.
 ## Build, sign, check
 
 ```sh
-git clone https://github.com/xcr-org/xcr-desktop && cd xcr-desktop
+git clone https://github.com/stkeights/credits && cd xcr-desktop
 git checkout desktop-0.5.204
 contrib/repro/build.sh desktop-0.5.204          # needs Docker or Podman and about 20 GB
 contrib/repro/attest.sh repro-desktop-0.5.204/dist/SHA256SUMS --tag desktop-0.5.204 \
@@ -52,7 +52,7 @@ go on the `build-attestations` branch of this repository, as `<tag>/<builder>/SH
   (`contrib/repro/Check-Builds.ps1`) before it signs the update manifest: a fault-tolerant quorum
   of `K(N) = min(3, floor((N + 1) / 2))` agreeing builders out of the `N` listed in
   `contrib/repro/builders/allowed_signers` (`-MinBuilders 0` auto default; see
-  `xcr-org/.github/docs/GOVERNANCE.md` §7) must have signed the same `SHA256SUMS`, and both apps
+  `stkeights/credits/docs/GOVERNANCE.md` §7) must have signed the same `SHA256SUMS`, and both apps
   must match it. `-EmergencySingleBuilder` lowers the floor to 1 for audited urgent hotfixes
   (still requiring at least one listed builder's byte-for-byte match), and `-IgnoreDissent`
   explicitly excludes a broken or compromised dissenting builder.

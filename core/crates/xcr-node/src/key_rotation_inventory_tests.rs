@@ -278,7 +278,7 @@ pub(crate) fn locate_immutable_crates(core_root: &Path) -> PathBuf {
                 let s = l
                     .strip_prefix("source = \"git+https://github.com/stkeights/credits-protocol.git")
                     .or_else(|| {
-                        l.strip_prefix("source = \"git+https://github.com/xcr-org/xcr-protocol.git")
+                        l.strip_prefix("source = \"git+https://github.com/stkeights/credits-protocol.git")
                     })?;
                 let (_, sha) = s.trim_end_matches('"').rsplit_once('#')?;
                 Some(sha.to_owned())

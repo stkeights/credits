@@ -55,7 +55,7 @@ mod tests {
 
     const SEED: [u8; 32] = [0x3c; 32];
     const FAKE_EXE: &[u8] = b"MZ\x90\x00-credits-desktop-release-binary-payload";
-    const URL: &str = "https://github.com/xcr-org/xcr-credits/releases/download/v0.4.0-testnet/xcr-desktop-windows-x86_64.exe";
+    const URL: &str = "https://github.com/stkeights/credits/releases/download/v0.4.0-testnet/xcr-desktop-windows-x86_64.exe";
 
     fn sign_v2(protocol: ReleaseProtocol) -> (DesktopUpdateManifest, ReleaseAuthority) {
         DesktopUpdateManifest::sign_for_binary_with_protocol(
@@ -384,7 +384,7 @@ mod tests {
             protocol,
         );
         manifest.linux_x86_64 = Some((
-            "https://github.com/xcr-org/xcr-credits/releases/download/v0.5.0/xcr-desktop-linux"
+            "https://github.com/stkeights/credits/releases/download/v0.5.0/xcr-desktop-linux"
                 .to_owned(),
             sha256(b"linux build"),
         ));

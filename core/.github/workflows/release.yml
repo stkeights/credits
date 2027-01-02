@@ -55,13 +55,13 @@ jobs:
           if [ -n "${ORG_TOKEN:-}" ]; then
             auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
             export GIT_CONFIG_COUNT=1
-            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_KEY_0="http.https://github.com/stkeights/.extraheader"
             export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
           fi
           rev="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' contrib/repro/xcr-immutable.rev | grep -v '^$' | head -n 1)"
           if [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
             git init ../xcr-immutable
-            git -C ../xcr-immutable remote add origin https://github.com/xcr-org/xcr-protocol.git
+            git -C ../xcr-immutable remote add origin https://github.com/stkeights/credits-protocol.git
             git -C ../xcr-immutable fetch --depth 1 origin "$rev"
             git -C ../xcr-immutable checkout --detach FETCH_HEAD
             [ "$(git -C ../xcr-immutable rev-parse HEAD)" = "$rev" ]
@@ -85,7 +85,7 @@ jobs:
           if [ -n "${ORG_TOKEN:-}" ]; then
             auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
             export GIT_CONFIG_COUNT=1
-            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_KEY_0="http.https://github.com/stkeights/.extraheader"
             export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
           fi
           cargo fetch --locked
@@ -110,11 +110,11 @@ jobs:
           if [ -n "${ORG_TOKEN:-}" ]; then
             auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
             export GIT_CONFIG_COUNT=1
-            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_KEY_0="http.https://github.com/stkeights/.extraheader"
             export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
           fi
           if [ ! -f ../.github/docs/CLAIMS.md ]; then
-            git clone --depth 1 https://github.com/xcr-org/.github.git ../.github
+            git clone --depth 1 https://github.com/stkeights/credits.git ../.github
           fi
 
       - name: Launch readiness gate (claims ledger)
@@ -151,13 +151,13 @@ jobs:
           if [ -n "${ORG_TOKEN:-}" ]; then
             auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
             export GIT_CONFIG_COUNT=1
-            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_KEY_0="http.https://github.com/stkeights/.extraheader"
             export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
           fi
           rev="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' contrib/repro/xcr-immutable.rev | grep -v '^$' | head -n 1)"
           if [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
             git init ../xcr-immutable
-            git -C ../xcr-immutable remote add origin https://github.com/xcr-org/xcr-protocol.git
+            git -C ../xcr-immutable remote add origin https://github.com/stkeights/credits-protocol.git
             git -C ../xcr-immutable fetch --depth 1 origin "$rev"
             git -C ../xcr-immutable checkout --detach FETCH_HEAD
             [ "$(git -C ../xcr-immutable rev-parse HEAD)" = "$rev" ]
@@ -378,14 +378,14 @@ jobs:
           # It is not a builder's attestation: those are signed, on the build-attestations branch.
           cp dist/SHA256SUMS "release/credits-${GITHUB_REF_NAME}-build-SHA256SUMS.txt"
           # The install scripts as they are at this tag, attested with the rest, so a user can
-          # check the script they downloaded (gh attestation verify install.sh --repo xcr-org/xcr-core)
+          # check the script they downloaded (gh attestation verify install.sh --repo stkeights/credits)
           # before running it. The attestation names the file by its SHA-256, so it covers the
-          # same file fetched from raw.githubusercontent.com/xcr-org/xcr-core/<tag>/scripts/ too.
+          # same file fetched from raw.githubusercontent.com/stkeights/credits/<tag>/scripts/ too.
           cp scripts/install.sh scripts/install.ps1 scripts/redeploy-testnet-node.sh release/
           ls -l release
 
       # Which workflow run, from which commit, built each file (`gh attestation verify <file>
-      # --repo xcr-org/xcr-core`). The signed archive manifest stays what installs check.
+      # --repo stkeights/credits`). The signed archive manifest stays what installs check.
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:

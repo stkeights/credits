@@ -46,10 +46,8 @@ $CoreSha = Get-RepoHead "xcr-core"
 $ServicesSha = Get-RepoHead "xcr-services"
 
 $Revs = [ordered]@{
-    "https://github.com/xcr-org/xcr-protocol.git"      = $ProtoSha
-    "https://github.com/xcr-org/xcr-immutable.git"     = $ProtoSha
-    "https://github.com/xcr-org/xcr-core.git"          = $CoreSha
-    "https://github.com/xcr-org/xcr-services.git"      = $ServicesSha
+    "https://github.com/stkeights/credits-protocol.git" = $ProtoSha
+    "https://github.com/stkeights/credits.git"          = $CoreSha
 }
 
 $Repos = @(

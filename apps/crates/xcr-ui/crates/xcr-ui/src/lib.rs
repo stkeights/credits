@@ -70,7 +70,7 @@
 //!
 //! Pure egui design system (tokens, typography, icons, components, brand drawing); no consensus,
 //! custody, storage, or wire ABI surface. Safe to evolve post-launch.
-//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 #![forbid(unsafe_code)]
 

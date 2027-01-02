@@ -166,7 +166,7 @@ $$\text{domain\textunderscore{}hash}\big(\texttt{"XCR.STATE.POCKET\textunderscor
 
 ## 7. Pinned test vectors
 
-The test [`crates/xcr-cli/tests/canonical_century_vectors.rs`](https://github.com/xcr-org/xcr-core/blob/main/crates/xcr-cli/tests/canonical_century_vectors.rs) checks every row below, using the seed `S = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f`:
+The test [`crates/xcr-cli/tests/canonical_century_vectors.rs`](https://github.com/stkeights/credits/blob/main/crates/xcr-cli/tests/canonical_century_vectors.rs) checks every row below, using the seed `S = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f`:
 
 | Primitive | Input | Expected output (hex or integer) |
 | :--- | :--- | :--- |

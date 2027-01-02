@@ -12,7 +12,7 @@
 # the same Linux app byte for byte and the same Windows app once its Authenticode signature is
 # removed. The owner signs the update manifest only after at least three independent builders'
 # signed SHA256SUMS agree (apps/desktop/scripts/publish-desktop-release.ps1). Each file also gets
-# a GitHub build-provenance attestation (`gh attestation verify <file> --repo xcr-org/xcr-apps`).
+# a GitHub build-provenance attestation (`gh attestation verify <file> --repo stkeights/credits`).
 #
 # The Windows executable is signed with the project's Authenticode certificate in Azure Artifact
 # Signing (formerly Trusted Signing) by the `sign-windows` job, before the checksums and
@@ -123,7 +123,7 @@ jobs:
           if [ -n "${ORG_TOKEN:-}" ]; then
             auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
             export GIT_CONFIG_COUNT=1
-            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_KEY_0="http.https://github.com/stkeights/.extraheader"
             export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
           fi
           cargo fetch --locked

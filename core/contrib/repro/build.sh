@@ -36,7 +36,7 @@
 # Rebuilds xcr-core's release binaries in the locked environment and prints their SHA-256 list.
 # This is what an independent builder runs (docs/REPRODUCIBLE_BUILDS.md):
 #
-#   git clone https://github.com/xcr-org/xcr-core && cd xcr-core
+#   git clone https://github.com/stkeights/credits && cd xcr-core
 #   git checkout v0.5.6                       # the release tag to check
 #   contrib/repro/build.sh v0.5.6             # results in ./repro-v0.5.6/dist
 #   contrib/repro/attest.sh repro-v0.5.6/dist/SHA256SUMS --tag v0.5.6 \
@@ -139,8 +139,8 @@ fi
 if [ ! -f "$RULES/Cargo.toml" ]; then
     RULES="$OUT/xcr-immutable-src"
     if [ ! -d "$RULES/.git" ]; then
-        echo "==> Cloning https://github.com/xcr-org/xcr-protocol.git into $RULES"
-        git clone --quiet https://github.com/xcr-org/xcr-protocol.git "$RULES"
+        echo "==> Cloning https://github.com/stkeights/credits-protocol.git into $RULES"
+        git clone --quiet https://github.com/stkeights/credits-protocol.git "$RULES"
     fi
     if [ "$IMM_REV" != HEAD ] && ! git -C "$RULES" cat-file -e "$IMM_REV^{commit}" 2>/dev/null; then
         git -C "$RULES" fetch --quiet origin "$IMM_REV"

@@ -22,10 +22,10 @@ Everything in this repository is free and open-source software, licensed under t
 
 Unlike the zero-dependency rules and node repositories (`xcr-protocol` and `xcr-core`), Credits
 for Android links permissively licensed Rust Android NDK, JNI, UI, GPU, and TLS crates alongside
-[`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol),
-[`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core),
-[`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui), and
-[`xcr-org/xcr-mobile`](https://github.com/xcr-org/xcr-mobile). Complete third-party notices and licence
+[`stkeights/credits-protocol`](https://github.com/stkeights/credits-protocol),
+[`stkeights/credits`](https://github.com/stkeights/credits),
+[`stkeights/credits`](https://github.com/stkeights/credits), and
+[`stkeights/credits`](https://github.com/stkeights/credits). Complete third-party notices and licence
 texts for all three Android targets (`aarch64-linux-android`, `armv7-linux-androideabi`, and
 `x86_64-linux-android`) are bundled in
 [`crates/xcr-android/assets/licences.txt`](crates/xcr-android/assets/licences.txt) (shown in the

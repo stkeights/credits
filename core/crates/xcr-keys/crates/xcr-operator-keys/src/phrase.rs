@@ -7,7 +7,7 @@
 //!
 //! Changing phrase normalization or acceptance rules alters the bytes fed to key derivation and
 //! prevents custodians from regenerating pinned release, rotation, and operator keys.
-//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
+//! See `stkeights/credits/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use xcr_crypto::operator_keys::accepted_phrase;

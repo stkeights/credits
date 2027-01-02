@@ -1029,7 +1029,7 @@ fn build_wallet_handle_response(peers: &[ExplorerSeed], raw_name: &str) -> (&'st
         }) = rpc_call(peer.addr, &req, Duration::from_millis(800))
         {
             if found {
-                let payable = format!("address:{}", owner);
+                let payable = xcr_sdk::format_payable_address(&owner);
                 return (
                     "200 OK",
                     format!(
@@ -1164,7 +1164,7 @@ pub fn serve_explorer_with_peers(
 ) -> io::Result<()> {
     let mut cached_snapshot: Option<CachedExplorerSnapshot> = None;
 
-    let intake = Intake::start(listener, 32_768)?;
+    let intake = Intake::start(listener, 65_536)?;
     loop {
         let Incoming {
             request: req,
@@ -1437,6 +1437,29 @@ mod tests {
 
         let (st_bad_handle, _) = build_wallet_handle_response(&[], "bad handle with spaces");
         assert_eq!(st_bad_handle, "400 Bad Request");
+
+        // Handle resolution must return a checksummed payable address accepted by `parse_payable_address`.
+        let owner = xcr_primitives::Address::from_bytes([0x42; 32]);
+        let (handle_peer, handle_stop) = spawn_mock_rpc_peer(move |req| match req {
+            NodeRpcRequest::ResolveHandle { .. } => Some(NodeRpcResponse::HandleResolution {
+                found: true,
+                normalized_name: "@alice.xcr".to_owned(),
+                owner,
+                stealth_uri: "address/private:deadbeef".to_owned(),
+                owner_since_epoch: 12,
+            }),
+            _ => None,
+        });
+        let (st_handle, body_handle) =
+            build_wallet_handle_response(&[ExplorerSeed::trusted("HandleSeed", handle_peer)], "@alice.xcr");
+        handle_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(st_handle, "200 OK", "{body_handle}");
+        let resolved = extract_json_hex_field(&body_handle, "address").unwrap();
+        assert_eq!(
+            xcr_sdk::parse_payable_address(resolved),
+            Some(owner),
+            "handle response must emit checksummed payable address: {body_handle}"
+        );
     }
 
     #[test]

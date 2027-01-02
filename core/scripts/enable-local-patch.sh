@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # Enables (or with `--disable`, removes) gitignored `.cargo/local-patch.toml` overrides across
 # sibling Credits (`XCR`) repositories so local multi-repo builds use sibling checkouts offline
-# while committed `Cargo.toml` manifests stay pinned to immutable `xcr-org` Git commit SHAs.
+# while committed `Cargo.toml` manifests stay pinned to immutable `stkeights` Git commit SHAs.
 
 set -eu
 
@@ -174,16 +174,15 @@ $repo_dir/apps/mobile/ios/.cargo/local-patch.toml|../../../../"
     for k in $kinds; do
         case "$k" in
             proto)
-                for url in "https://github.com/xcr-org/xcr-protocol.git" "https://github.com/xcr-org/xcr-immutable.git"; do
-                    if repo_uses_url "$repo_dir" "$url"; then
-                        printf '[patch."%s"]\n' "$url" >> "$tmp_body"
-                        write_proto_entries >> "$tmp_body"
-                        echo "" >> "$tmp_body"
-                    fi
-                done
+                url="https://github.com/stkeights/credits-protocol.git"
+                if repo_uses_url "$repo_dir" "$url"; then
+                    printf '[patch."%s"]\n' "$url" >> "$tmp_body"
+                    write_proto_entries >> "$tmp_body"
+                    echo "" >> "$tmp_body"
+                fi
                 ;;
             core)
-                url="https://github.com/xcr-org/xcr-core.git"
+                url="https://github.com/stkeights/credits.git"
                 if repo_uses_url "$repo_dir" "$url"; then
                     printf '[patch."%s"]\n' "$url" >> "$tmp_body"
                     write_core_entries >> "$tmp_body"
@@ -191,7 +190,7 @@ $repo_dir/apps/mobile/ios/.cargo/local-patch.toml|../../../../"
                 fi
                 ;;
             services)
-                url="https://github.com/xcr-org/xcr-services.git"
+                url="https://github.com/stkeights/credits.git"
                 if repo_uses_url "$repo_dir" "$url"; then
                     svc_entries="$(write_services_entries)"
                     if [ -n "$svc_entries" ]; then
@@ -201,13 +200,12 @@ $repo_dir/apps/mobile/ios/.cargo/local-patch.toml|../../../../"
                 fi
                 ;;
             shared)
-                for url in "https://github.com/xcr-org/xcr-client-shared.git" "https://github.com/xcr-org/xcr-ui.git"; do
-                    if repo_uses_url "$repo_dir" "$url"; then
-                        printf '[patch."%s"]\n' "$url" >> "$tmp_body"
-                        write_shared_entries >> "$tmp_body"
-                        echo "" >> "$tmp_body"
-                    fi
-                done
+                url="https://github.com/stkeights/credits.git"
+                if repo_uses_url "$repo_dir" "$url"; then
+                    printf '[patch."%s"]\n' "$url" >> "$tmp_body"
+                    write_shared_entries >> "$tmp_body"
+                    echo "" >> "$tmp_body"
+                fi
                 ;;
         esac
     done

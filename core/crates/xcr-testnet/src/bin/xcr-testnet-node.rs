@@ -36,7 +36,7 @@
 
 //! Multi-process node harness binary spawned by `xcr-testnet` network/attack tests and GPU worker
 //! pipe tests (`peer`, `daemon`, and `gpu-worker`). Production operators run `xcr-console`
-//! (`https://github.com/xcr-org/xcr-console`).
+//! (`https://github.com/stkeights/credits`).
 
 use std::env;
 use std::fs;

@@ -1,6 +1,6 @@
 # Enables (or with `-Disable`, removes) gitignored `.cargo/local-patch.toml` overrides across
 # sibling Credits (`XCR`) repositories so local multi-repo builds use sibling checkouts offline
-# while committed `Cargo.toml` manifests stay pinned to immutable `xcr-org` Git commit SHAs.
+# while committed `Cargo.toml` manifests stay pinned to immutable `stkeights` Git commit SHAs.
 
 param(
     [switch]$Disable
@@ -160,29 +160,27 @@ foreach ($entry in $RepoKinds.GetEnumerator()) {
     foreach ($kind in $entry.Value) {
         switch ($kind) {
             "proto" {
-                foreach ($url in @("https://github.com/xcr-org/xcr-protocol.git", "https://github.com/xcr-org/xcr-immutable.git")) {
-                    if ($combinedText.Contains($url)) {
-                        $sections += (Build-PatchSection $url $ProtoEntries)
-                    }
+                $url = "https://github.com/stkeights/credits-protocol.git"
+                if ($combinedText.Contains($url)) {
+                    $sections += (Build-PatchSection $url $ProtoEntries)
                 }
             }
             "core" {
-                $url = "https://github.com/xcr-org/xcr-core.git"
+                $url = "https://github.com/stkeights/credits.git"
                 if ($combinedText.Contains($url)) {
                     $sections += (Build-PatchSection $url $CoreEntries)
                 }
             }
             "services" {
-                $url = "https://github.com/xcr-org/xcr-services.git"
+                $url = "https://github.com/stkeights/credits.git"
                 if ($combinedText.Contains($url) -and $ServicesEntries.Count -gt 0) {
                     $sections += (Build-PatchSection $url $ServicesEntries)
                 }
             }
             "shared" {
-                foreach ($url in @("https://github.com/xcr-org/xcr-client-shared.git", "https://github.com/xcr-org/xcr-ui.git")) {
-                    if ($combinedText.Contains($url)) {
-                        $sections += (Build-PatchSection $url $SharedEntries)
-                    }
+                $url = "https://github.com/stkeights/credits.git"
+                if ($combinedText.Contains($url)) {
+                    $sections += (Build-PatchSection $url $SharedEntries)
                 }
             }
         }
