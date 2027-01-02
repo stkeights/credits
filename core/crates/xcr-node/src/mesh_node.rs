@@ -679,14 +679,15 @@ impl NodeState {
     ) -> io::Result<VerifiedSeal> {
         let prev_q8 = self.canonical_prev_difficulty_q8();
         let expected_prev_root = self.expected_zk_prev_state_root();
+        let expected_tx_batch_root = self.expected_zk_tx_batch_root();
         let zk_proofs =
             self.epoch_zk_batch_proofs(sealing_epoch, &self.consensus.active_epoch_seed);
         let eligible_relays = self.eligible_edge_relays_for_epoch(sealing_epoch);
         // [DA-C3 F-08]: Bind the cache key to `active_epoch_seed`, exact `Option` discriminants
-        // for `prev_q8` & `expected_prev_state_root`, `eligible_relays`, `zk_proofs`, AND the full
-        // canonical wire serialization of every `(sh, val_pk, rew_pk)` so mutated share fields or
-        // key schemes can NEVER collide with a cached entry!
-        let mut id_bytes = Vec::with_capacity(shares.len() * 256 + zk_proofs.len() * 32 + 128);
+        // for `prev_q8`, `expected_prev_state_root`, & `expected_tx_batch_root`, `eligible_relays`,
+        // `zk_proofs`, AND the full canonical wire serialization of every `(sh, val_pk, rew_pk)` so
+        // mutated share fields or key schemes can NEVER collide with a cached entry!
+        let mut id_bytes = Vec::with_capacity(shares.len() * 256 + zk_proofs.len() * 32 + 160);
         id_bytes.extend_from_slice(&sealing_epoch.0.to_le_bytes());
         id_bytes.extend_from_slice(self.consensus.active_epoch_seed.as_bytes());
         id_bytes.extend_from_slice(&max_silence.to_le_bytes());
@@ -698,6 +699,13 @@ impl NodeState {
             None => id_bytes.push(0),
         }
         match expected_prev_root {
+            Some(root) => {
+                id_bytes.push(1);
+                id_bytes.extend_from_slice(root.as_bytes());
+            }
+            None => id_bytes.push(0),
+        }
+        match expected_tx_batch_root {
             Some(root) => {
                 id_bytes.push(1);
                 id_bytes.extend_from_slice(root.as_bytes());
@@ -861,18 +869,20 @@ impl NodeState {
             }
         }
 
-        let verified = verify_seal_shares_with_zk_proofs_bound_and_eligible_relays(
+        let verified = xcr_epoch_kernel::verify_seal_shares_with_zk_proofs_pinned_and_eligible_relays(
             &self.config.rules,
             sealing_epoch,
             &self.consensus.active_epoch_seed,
             prev_q8,
             expected_prev_root,
+            expected_tx_batch_root.as_ref(),
             &self.consensus.last_seal_shares,
             shares,
             max_silence,
             &zk_proofs,
             eligible_relays.as_ref(),
-        )?;
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         for (sh, val_pk, rew_pk) in shares {
             self.record_verified_share(
                 sealing_epoch,

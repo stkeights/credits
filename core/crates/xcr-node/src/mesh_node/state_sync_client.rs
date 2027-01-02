@@ -333,6 +333,9 @@ pub(super) struct InFlightWanSync {
     /// Pages asked for and not yet received, with when they were last asked for.
     pub(super) requested: BTreeMap<u64, Instant>,
     pub(super) last_progress_at: Option<Instant>,
+    /// Effective stall timeout for this sync session (`Duration::ZERO` defaults to
+    /// [`SYNC_STALL_TIMEOUT`], preserving fast devnet/test timeouts while allowing `10s` on WAN).
+    pub(super) stall_timeout: Duration,
     pub(super) active_epoch: EpochId,
     pub(super) settled_epoch: EpochId,
     pub(super) active_epoch_seed: Hash32,
@@ -404,13 +407,31 @@ pub(super) struct InFlightWanSync {
 }
 
 impl InFlightWanSync {
-    fn build_sync_machine(target: MachineSyncTarget, now_ms: u64) -> WanSyncMachine {
+    pub(super) fn effective_stall_timeout(&self) -> Duration {
+        if self.stall_timeout.is_zero() {
+            SYNC_STALL_TIMEOUT
+        } else {
+            self.stall_timeout
+        }
+    }
+
+    fn effective_stall_timeout_ms(&self) -> u64 {
+        u64::try_from(self.effective_stall_timeout().as_millis())
+            .unwrap_or(DEFAULT_SYNC_STALL_TIMEOUT_MS)
+            .max(1)
+    }
+
+    fn build_sync_machine(
+        target: MachineSyncTarget,
+        now_ms: u64,
+        stall_timeout_ms: u64,
+    ) -> WanSyncMachine {
         let mut sync_machine = WanSyncMachine::new(WanSyncConfig {
             max_chunk_bytes: MTU_SYNC_PAGE_BYTES,
             max_pages: MAX_SYNC_PAGES,
             max_total_bytes: MAX_IN_FLIGHT_UNVERIFIED_RAM_BYTES,
             retry_interval_ms: DEFAULT_SYNC_RETRY_INTERVAL_MS,
-            stall_timeout_ms: DEFAULT_SYNC_STALL_TIMEOUT_MS,
+            stall_timeout_ms,
             ..WanSyncConfig::default()
         });
         let _ = sync_machine.start(target, now_ms);
@@ -447,17 +468,36 @@ impl InFlightWanSync {
     /// Starts syncing from `peer`, optionally suppressing mirror peering (e.g., on retry after a
     /// mirror-tainted sync failure, `C-25`).
     pub(super) fn begin_with_mirror_mode(&mut self, peer: SocketAddr, disable_mirrors: bool) {
+        self.begin_with_options(peer, disable_mirrors, SYNC_STALL_TIMEOUT);
+    }
+
+    /// Starts syncing from `peer` with explicit mirror-suppression and stall-timeout configuration.
+    pub(super) fn begin_with_options(
+        &mut self,
+        peer: SocketAddr,
+        disable_mirrors: bool,
+        stall_timeout: Duration,
+    ) {
         self.cleanup_staged_ssts();
         let now = Instant::now();
+        let effective_timeout = if stall_timeout.is_zero() {
+            SYNC_STALL_TIMEOUT
+        } else {
+            stall_timeout
+        };
+        let stall_timeout_ms = u64::try_from(effective_timeout.as_millis())
+            .unwrap_or(DEFAULT_SYNC_STALL_TIMEOUT_MS)
+            .max(1);
         let target = MachineSyncTarget {
             target_epoch: EpochId(0),
             expected_state_root: Hash32::ZERO,
             expected_items_digest: Hash32::ZERO,
         };
-        let sync_machine = Self::build_sync_machine(target, 0);
+        let sync_machine = Self::build_sync_machine(target, 0, stall_timeout_ms);
         *self = Self {
             peer: Some(peer),
             last_progress_at: Some(now),
+            stall_timeout: effective_timeout,
             started_at: Some(now),
             requested: BTreeMap::from([(0, now)]),
             page_assignee: BTreeMap::from([(0, peer)]),
@@ -476,7 +516,8 @@ impl InFlightWanSync {
     pub(super) fn set_sync_target(&mut self, target: MachineSyncTarget, now: Instant) {
         self.pinned_sync_target = Some(target);
         let now_ms = self.elapsed_ms_at(now);
-        self.sync_machine = Self::build_sync_machine(target, now_ms);
+        let timeout_ms = self.effective_stall_timeout_ms();
+        self.sync_machine = Self::build_sync_machine(target, now_ms, timeout_ms);
         self.sync_machine_exact_stream = true;
     }
 
@@ -490,7 +531,8 @@ impl InFlightWanSync {
         }
         let now_ms = self.elapsed_ms_at(now);
         let target = self.current_machine_target();
-        self.sync_machine = Self::build_sync_machine(target, now_ms);
+        let timeout_ms = self.effective_stall_timeout_ms();
+        self.sync_machine = Self::build_sync_machine(target, now_ms, timeout_ms);
     }
 
     /// Evaluates the underlying Sans-I/O [`WanSyncMachine`] stall/retry tick at `now` (`BI-H07`).
@@ -587,6 +629,7 @@ impl InFlightWanSync {
         let (
             peer,
             progress,
+            stall_timeout,
             started_at,
             disable_mirrors,
             staging_store,
@@ -597,6 +640,7 @@ impl InFlightWanSync {
         ) = (
             self.peer,
             self.last_progress_at,
+            self.effective_stall_timeout(),
             self.started_at,
             self.disable_mirrors,
             self.staging_store.take(),
@@ -617,13 +661,17 @@ impl InFlightWanSync {
             u64::try_from(Instant::now().saturating_duration_since(s).as_millis())
                 .unwrap_or(u64::MAX)
         });
-        let sync_machine = Self::build_sync_machine(target, now_ms);
+        let stall_timeout_ms = u64::try_from(stall_timeout.as_millis())
+            .unwrap_or(DEFAULT_SYNC_STALL_TIMEOUT_MS)
+            .max(1);
+        let sync_machine = Self::build_sync_machine(target, now_ms, stall_timeout_ms);
         *self = Self {
             peer,
             snapshot_id,
             total_pages,
             next_request: 1,
             last_progress_at: progress,
+            stall_timeout,
             started_at,
             disable_mirrors,
             sync_machine,
@@ -1039,7 +1087,9 @@ impl InFlightWanSync {
             if !self.verify_page_with_proof(page, &items, &proof) {
                 return SyncProgress::OverLimit;
             }
-        } else if self.page_manifest_root.is_some() {
+        } else if self.page_manifest_root.is_some()
+            && !single_item_page_cannot_fit_proof(&items, page_bytes, self.total_pages)
+        {
             return SyncProgress::OverLimit;
         }
         if let Some(manifest) = &self.page_manifest
@@ -1186,7 +1236,7 @@ impl InFlightWanSync {
         // Probe up to 3 additional ready peers when the snapshot spans more than one window
         // (suppressed if `self.disable_mirrors` is set after a mirror-tainted retry, `C-25`).
         if !self.disable_mirrors
-            && self.chain_verified
+            && (self.chain_verified || (self.verified_links > 0 && self.verified_matches_trusted))
             && self.page0_digest.is_some()
             && self.total_pages > SYNC_PAGE_WINDOW as u64
             && self.mirror_peers.len() + self.mirror_probes.len() < 3
@@ -1744,6 +1794,35 @@ pub(super) const SYNC_PAGE_RETRY: Duration = Duration::from_millis(DEFAULT_SYNC_
 pub(super) const SYNC_STALL_TIMEOUT: Duration =
     Duration::from_millis(DEFAULT_SYNC_STALL_TIMEOUT_MS);
 
+/// Returns `true` iff a single-item page (`items.len() == 1`) is too large for a server to
+/// attach a trailing `SnapshotPageProof` under frozen `MAX_SYNC_PAGE_BYTES` (`49,152 B`).
+fn single_item_page_cannot_fit_proof(
+    items: &[SyncItem],
+    page_bytes: usize,
+    total_pages: u64,
+) -> bool {
+    if items.len() != 1 || total_pages == 0 {
+        return false;
+    }
+    const SYNC_PAGE_HEADER_BUDGET: usize = 64;
+    let depth = if total_pages <= 1 {
+        0usize
+    } else {
+        total_pages.next_power_of_two().trailing_zeros() as usize
+    };
+    let min_proof_len = SyncItem::SnapshotPageProof {
+        snapshot_pages_root: Hash32::ZERO,
+        total_pages,
+        page_index: 0,
+        siblings: vec![Hash32::ZERO; depth.min(MAX_SNAPSHOT_PAGE_PROOF_DEPTH)],
+    }
+    .framed_len();
+    SYNC_PAGE_HEADER_BUDGET
+        .saturating_add(page_bytes)
+        .saturating_add(min_proof_len)
+        > xcr_wire_protocol::p2p::MAX_SYNC_PAGE_BYTES
+}
+
 /// A catch-up snapshot split into pages once, backed either by an immutable on-disk `XCRSNP01`
 /// [`DiskSnapshotHandle`] (`O(1)` RAM, `[S2-EXIST-4]`) or an in-memory item slice for unit tests,
 /// together with its canonical [`SnapshotPageManifest`] for per-page Merkle proofs (`[C-25]`).
@@ -1756,7 +1835,7 @@ pub(super) enum SyncPages {
     DiskBacked {
         handle: DiskSnapshotHandle,
         cleanup_on_drop: bool,
-        manifest: SnapshotPageManifest,
+        manifest: Option<SnapshotPageManifest>,
     },
 }
 
@@ -1782,7 +1861,7 @@ impl SyncPages {
     pub(super) fn from_disk_handle_with_manifest(
         handle: DiskSnapshotHandle,
         cleanup_on_drop: bool,
-        manifest: SnapshotPageManifest,
+        manifest: Option<SnapshotPageManifest>,
     ) -> Self {
         Self::DiskBacked {
             handle,
@@ -1800,14 +1879,18 @@ impl SyncPages {
 
     pub(super) fn manifest_root(&self) -> Hash32 {
         match self {
-            Self::InMemory { manifest, .. } | Self::DiskBacked { manifest, .. } => manifest.root(),
+            Self::InMemory { manifest, .. } => manifest.root(),
+            Self::DiskBacked { manifest, .. } => {
+                manifest.as_ref().map_or(Hash32::ZERO, SnapshotPageManifest::root)
+            }
         }
     }
 
     pub(super) fn page_proof(&self, page: u64) -> Option<SnapshotPageProof> {
         match self {
-            Self::InMemory { manifest, .. } | Self::DiskBacked { manifest, .. } => {
-                manifest.prove_page(page)
+            Self::InMemory { manifest, .. } => manifest.prove_page(page),
+            Self::DiskBacked { manifest, .. } => {
+                manifest.as_ref().and_then(|m| m.prove_page(page))
             }
         }
     }

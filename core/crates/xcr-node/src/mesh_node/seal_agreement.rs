@@ -253,6 +253,48 @@ impl SealRound {
         }
         protected
     }
+
+    /// Returns `(active_roots, min_keep_round)` covering every `EdgeRelay` `(relay_node, root)`
+    /// pair referenced by locked, valid, decided, current-round, or near-current deferred
+    /// proposals so abandoned earlier rounds can be unpinned cleanly.
+    pub(in crate::mesh_node) fn active_relay_roots(&self) -> (BTreeSet<(Address, Hash32)>, u32) {
+        let cur_round = self.engine.round();
+        let min_keep_round = cur_round.saturating_sub(1);
+        let mut active_roots: BTreeSet<(Address, Hash32)> = BTreeSet::new();
+        let mut collect_body = |seal_id: Hash32| {
+            if let Some(body) = self.bodies.get(&seal_id) {
+                for (relay_node, _, root) in body.verified.dag.edge_relay_commitments() {
+                    active_roots.insert((relay_node, root));
+                }
+            }
+        };
+        if let Some((_, lid)) = self.engine.locked() {
+            collect_body(lid);
+        }
+        if let Some((_, vid)) = self.engine.valid() {
+            collect_body(vid);
+        }
+        if let Some(cert) = self.certificate.as_ref() {
+            collect_body(cert.seal_id);
+        }
+        if let Some(prop) = self.engine.proposal(cur_round) {
+            collect_body(prop.seal_id);
+        }
+        for (&def_round, (_, msg)) in &self.deferred_proposals {
+            if def_round >= min_keep_round
+                && let P2pMessage::SealProposal { shares, .. } = msg
+            {
+                for (sh, _, _) in shares {
+                    if let WorkProof::EdgeRelay { receipt_root, .. } = sh.work
+                        && receipt_root != Hash32::ZERO
+                    {
+                        active_roots.insert((sh.author, receipt_root));
+                    }
+                }
+            }
+        }
+        (active_roots, min_keep_round)
+    }
 }
 
 /// A seal this node applied, kept for peers that missed it.

@@ -543,6 +543,7 @@ pub(super) struct SyncItemDiskPageWriter {
     items_in_page: u64,
     max_page_bytes: usize,
     max_page_items: usize,
+    has_oversized_page: bool,
 }
 
 /// Byte headroom reserved per multi-item sync page so `on_sync_chunk_request` can attach a
@@ -580,6 +581,7 @@ impl SyncItemDiskPageWriter {
             max_page_items: xcr_wire_protocol::p2p::MAX_SYNC_PAGE_ITEMS
                 .saturating_sub(1)
                 .max(1),
+            has_oversized_page: false,
         })
     }
 
@@ -601,6 +603,9 @@ impl SyncItemDiskPageWriter {
         if self.items_in_page == 0 {
             return Ok(());
         }
+        if self.page_buf.len() > self.max_page_bytes {
+            self.has_oversized_page = true;
+        }
         let page_index = self.page_hashes.len() as u64;
         let page_hash = compute_snapshot_page_hash(page_index, &self.page_items);
         self.writer
@@ -617,6 +622,20 @@ impl SyncItemDiskPageWriter {
     ) -> io::Result<(DiskSnapshotHandle, SnapshotPageManifest)> {
         self.flush_page()?;
         let manifest = SnapshotPageManifest::from_page_hashes(self.page_hashes);
+        let handle = self.writer.finish()?;
+        Ok((handle, manifest))
+    }
+
+    /// Finishes writing the snapshot and returns `None` for the per-page manifest whenever any
+    /// single-item page exceeded `max_page_bytes` (`48,000 B`, e.g. a `K >= 14` hybrid `SealLink`)
+    /// so Page 0 does not pin a manifest root that oversized pages cannot attach a proof for under
+    /// frozen `MAX_SYNC_PAGE_BYTES` (`49,152 B`).
+    pub(super) fn finish_with_manifest_checked(
+        mut self,
+    ) -> io::Result<(DiskSnapshotHandle, Option<SnapshotPageManifest>)> {
+        self.flush_page()?;
+        let manifest = (!self.has_oversized_page)
+            .then(|| SnapshotPageManifest::from_page_hashes(self.page_hashes));
         let handle = self.writer.finish()?;
         Ok((handle, manifest))
     }
