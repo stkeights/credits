@@ -34,6 +34,7 @@ const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 const WS_EX_APPWINDOW: u32 = 0x0004_0000;
 
 const SW_HIDE: i32 = 0;
+const SW_SHOWNORMAL: i32 = 1;
 const SW_SHOW: i32 = 5;
 const SW_RESTORE: i32 = 9;
 
@@ -1744,9 +1745,14 @@ impl WinDesktopHost {
             st.register_or_update_tray(true);
         }
 
-        // SAFETY: Displays and focuses the newly created window.
+        // SAFETY: First `ShowWindow` consumes `STARTUPINFO.wShowWindow` (e.g. `WindowStyle = 7` on
+        // Windows Start Menu `.lnk` shortcuts or `Start-Process -WindowStyle Hidden`); the second
+        // `SW_SHOWNORMAL` call guarantees the native Credits Console window is always visible,
+        // restored, and focused on startup.
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+            let _ = SetForegroundWindow(hwnd);
             let _ = UpdateWindow(hwnd);
         }
 
