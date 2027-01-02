@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local AEAD-encrypted segmented wallet activity log (`<wallet>.history` rolling 4 MiB segments,
 //! `[S5-E7]`, `[S5-C3]`) and streaming decrypted stealth memo feed with strict terminal-escape
 //! sanitization (`sanitize_terminal_text`).

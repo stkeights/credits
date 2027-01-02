@@ -2,7 +2,7 @@
 name = "xcr-ctgrind"
 version = "0.0.0"
 edition = "2024"
-license = "Apache-2.0"
+license = "AGPL-3.0-only"
 publish = false
 description = "Standalone Valgrind memcheck constant-time taint-analysis (ctgrind) harness for xcr-crypto secret-bearing operations (excluded from xcr-core workspace)."
 

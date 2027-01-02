@@ -19,7 +19,7 @@ Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rus
 | **Settlement** | About 150–250 ms for ordinary payments, and for private payments through the shielded pool once the wallet has made its proof (**private by default from Mainnet genesis**, `shielded_pool_deposits: true`, `fast_pool_spends: true`). Contract operations, new accounts and claims confirm when the 60-second epoch is sealed. |
 | **Fees** | A fraction of a cent, after 3 free transfers a day. 70% goes to network workers, 15% to a long-term security pool and 15% is burned. |
 | **Quantum security** | Accounts, validator votes, multisig, network encryption and stealth addresses all combine classical and post-quantum cryptography (ML-DSA-65, ML-KEM-768). |
-| **Safety and licence** | `unsafe` code is forbidden in 20 of the 25 crates · Zero external dependencies · Rust 2024 edition · Apache-2.0 |
+| **Safety and licence** | `unsafe` code is forbidden in 20 of the 25 crates · Zero external dependencies · Rust 2024 edition · AGPL-3.0-only |
 
 ### Ecosystem repositories
 
@@ -241,8 +241,8 @@ Run it as the user that owns the node; run it as root only to have it install th
 
 Thank you for your interest in Credits. Code reviews, security reports, bug reports and benchmark results are all welcome through GitHub issues and pull requests. Please report security issues privately (see [docs/SECURITY.md](https://github.com/stkeights/credits/blob/main/docs/SECURITY.md)). Before contributing, read [CONTRIBUTING.md](CONTRIBUTING.md); [docs/GOVERNANCE.md](https://github.com/stkeights/credits/blob/main/docs/GOVERNANCE.md) describes how changes are proposed, reviewed and released.
 
-Credits is free and open-source software, licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`), including an explicit patent grant. Individuals, wallets, merchants, exchanges, hardware signers and app-store publishers can use, study, modify, integrate and distribute it without copyleft restrictions or a separate contributor licence agreement; see [LICENSING.md](LICENSING.md).
+Credits is free and open-source software, licensed under the [GNU Affero General Public License, Version 3.0](LICENSE) (`AGPL-3.0-only`, with Section 7 Additional Permission), including an explicit patent grant. Individuals, wallets, merchants, exchanges, hardware signers and app-store publishers can use, study, modify, integrate and distribute it without copyleft restrictions or a separate contributor licence agreement; see [LICENSING.md](LICENSING.md).
 
 Files copied from other projects keep their own licences, as noted beside them (for example the [RPO reference files](https://github.com/stkeights/credits-protocol/blob/main/crates/proofs/xcr-stark/tests/vectors/rpo/README.md)).
 
-Apache-2.0 does not grant trademark rights (Section 6). Use of the **Credits** and **XCR** names and the `∀` mark is covered by the [trademark and brand policy](TRADEMARK.md).
+AGPL-3.0-only does not grant trademark rights (Section 6). Use of the **Credits** and **XCR** names and the `∀` mark is covered by the [trademark and brand policy](TRADEMARK.md).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Native OS console geometry, raw non-blocking input/resize polling, secret prompt,
 //! and zero-subprocess process inspection/termination (`kernel32` on Windows, `libc` on Unix).
 //!

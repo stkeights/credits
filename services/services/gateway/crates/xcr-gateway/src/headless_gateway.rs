@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Credits
 
 //! Headless HTTP/1.1 server for Merchant POS, HMAC webhooks, `HTTP 402` challenges, metered

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Native Win32 `kernel32` Console & Process FFI (zero `powershell.exe` / `tasklist.exe` / `taskkill.exe`),
 //! with pre-init code-page/mode snapshots, `SetConsoleCtrlHandler` restoration, and unbuffered secret reads.
 

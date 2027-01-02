@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Credits
 
 //! Customers' receipts (`POST /api/receipt`), taken in a queue and opened on a background worker.

@@ -2,26 +2,27 @@
 
 # Licensing
 
-Everything in this repository (`xcr-org/xcr-protocol`) is free and open-source software, licensed under the
-[Apache License, Version 2.0](LICENSE) (`Apache-2.0`).
+Everything in this repository is free and open-source software, licensed under the
+[GNU Affero General Public License, Version 3.0](LICENSE) (`AGPL-3.0-only`), together with the
+Additional Permission under GNU AGPL version 3 section 7 set out in [LICENSE](LICENSE).
 
-- **Copyright and patent grants (Sections 2 and 3):** Anyone, including individuals, wallets,
-  exchanges, custodians, payment processors, hardware signers, and mobile or desktop app-store
-  publishers, may use, copy, modify, integrate and distribute the code in source or binary form
-  under the terms of `Apache-2.0`. The licence includes an explicit patent grant, which ends for
-  anyone who brings patent litigation over the work.
-- **Contributions (Section 5):** Unless you explicitly state otherwise, any contribution
-  intentionally submitted for inclusion in this repository is licensed under `Apache-2.0`,
-  without additional terms or a separate contributor licence agreement (CLA). Do not contribute
-  code you didn't write unless its licence allows distribution under `Apache-2.0`.
-- **Trademarks (Section 6):** `Apache-2.0` does not grant permission to use the project's
-  trademarks, currency ticker, or visual marks. Use of the **Credits** and **XCR** names and the
-  `∀` mark is governed by [TRADEMARK.md](TRADEMARK.md).
+- **Copyleft and Section 7 Additional Permission:** Use, modification, and distribution are
+  governed by `AGPL-3.0-only`, with the Section 7 Additional Permission in [LICENSE](LICENSE)
+  granting optional MIT or Apache-2.0 terms solely for: (1) standalone cryptographic primitives
+  for global security, (2) wallets, hardware signers, and client SDKs for Credits (XCR),
+  (3) App Store and Google Play Store distribution of such wallets/clients, (4) Credits (XCR)
+  exchange, merchant, and payment integration, and (5) unmodified RPC, explorer, indexer, and
+  node infrastructure connecting to official Credits (XCR) mainnet (`xcr-mainnet-2027`),
+  testnets, or devnets.
+- **Contributions:** Unless you explicitly state otherwise, any contribution intentionally
+  submitted for inclusion in this repository is licensed under `AGPL-3.0-only` together with
+  the Section 7 Additional Permission in [LICENSE](LICENSE), without additional terms or a
+  separate contributor licence agreement (CLA).
+- **Trademarks:** Neither `AGPL-3.0-only` nor the Section 7 Additional Permission grants
+  permission to use the project's trademarks, currency ticker, or visual marks. Use of the
+  **Credits** and **XCR** names and the `∀` mark is governed by [TRADEMARK.md](TRADEMARK.md).
 
 ## Third-party code
 
-This protocol rules repository builds with **zero external Rust crates** (`Cargo.lock` contains only
-the 14 workspace crates and zero `source =` entries, enforced by `deny.toml`). Reference files and
-test vectors copied from external standards or projects keep their own upstream licences, as noted
-beside them (for example the NIST ACVP/CAVP vectors, C2SP Wycheproof vectors, and the
-[RPO reference files](crates/proofs/xcr-stark/tests/vectors/rpo/README.md)).
+Third-party libraries, icons, fonts, and test vectors keep their own licences as documented in
+the bundled notice files (`assets/licences.txt`) and beside their respective assets.

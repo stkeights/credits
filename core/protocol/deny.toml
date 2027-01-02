@@ -9,7 +9,7 @@
 ## :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           ##
 ## :=========--------###---------------------###--------=========:                                ##
 ## :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      ##
-## :=========--------#####-----------------#####--------=========:  Apache-2.0                    ##
+## :=========--------#####-----------------#####--------=========:  AGPL-3.0-only                 ##
 ## :=================#####=================#####=================:  Copyright (c) 2026 Credits    ##
 ## :---------======###############################======---------:                                ##
 ## :---------======###############################======---------:  ----------------------------- ##
@@ -33,7 +33,7 @@
 ## ============================================================================================== ##
 
 # Supply-chain rules for xcr-protocol, checked in CI by `cargo deny check`.
-# Every crate in xcr-protocol is a zero-dependency workspace crate under Apache-2.0.
+# Every crate in xcr-protocol is a zero-dependency workspace crate under AGPL-3.0-only.
 
 [graph]
 targets = [
@@ -52,7 +52,7 @@ ignore = []
 
 [licenses]
 version = 2
-allow = ["Apache-2.0"]
+allow = ["AGPL-3.0-only"]
 confidence-threshold = 0.93
 private = { ignore = false }
 

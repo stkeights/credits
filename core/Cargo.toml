@@ -60,7 +60,7 @@ default-members = [
 version = "0.5.13"
 edition = "2024"
 rust-version = "1.100.0"
-license = "Apache-2.0"
+license = "AGPL-3.0-only"
 repository = "https://github.com/stkeights/credits"
 # Never published to crates.io: other repositories take these crates from git, by commit.
 publish = false

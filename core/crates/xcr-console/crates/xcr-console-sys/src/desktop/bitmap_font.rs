@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Zero-dependency crisp 8×16 monospace bitmap glyph renderer for software-rasterized desktop
 //! surfaces (Linux X11 pure-Rust container) and fallback rendering.
 //!

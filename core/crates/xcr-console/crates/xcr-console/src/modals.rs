@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Modal view projection and non-blocking modal keystroke state machine (`[S5-H2]`, `[S5-E5]`,
 //! `[S5-C4]`). All heavy Argon2id, post-quantum signing, and RPC operations dispatch asynchronously
 //! to the dedicated 16 MiB background action worker.

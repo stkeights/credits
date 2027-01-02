@@ -4,9 +4,9 @@
 
 *Copyright © 2026 Sam Keightley and Credits (`XCR`) Contributors.*
 
-The source code in this repository is free and open-source software licensed under the **[Apache License, Version 2.0](LICENSE)** (`Apache-2.0`), granting broad copyright and patent permissions to audit, compile, modify, and redistribute the code.
+The source code in this repository is free and open-source software licensed under the **[GNU Affero General Public License, Version 3.0](LICENSE) (`AGPL-3.0-only`, with Section 7 Additional Permission)** (`AGPL-3.0-only`), granting broad copyright and patent permissions to audit, compile, modify, and redistribute the code.
 
-**Copyright licences do not grant trademark rights.** Under Section 6 of `Apache-2.0`, the software licence does not permit the use of the project's trade names, trademarks, service marks, or product names, except as required for reasonable and customary attribution. This policy defines clear rules so developers, merchants, and exchanges can build openly while protecting everyday users from counterfeit binaries and lookalike forks.
+**Copyright licences do not grant trademark rights.** Under Section 6 of `AGPL-3.0-only`, the software licence does not permit the use of the project's trade names, trademarks, service marks, or product names, except as required for reasonable and customary attribution. This policy defines clear rules so developers, merchants, and exchanges can build openly while protecting everyday users from counterfeit binaries and lookalike forks.
 
 ---
 
@@ -42,5 +42,5 @@ To protect users against impersonation, tampered installers, and altered monetar
 
 ## 4. Guiding Principle
 
-* **The code belongs to everyone** (`Apache-2.0`).
+* **The code belongs to everyone** (`AGPL-3.0-only`).
 * **The brand identifies one honest, zero-premine network** (`xcr-mainnet-2027`), ensuring users always know which software and ledger they are trusting.

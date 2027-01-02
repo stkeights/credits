@@ -9,7 +9,7 @@
 ## :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           ##
 ## :=========--------###---------------------###--------=========:                                ##
 ## :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      ##
-## :=========--------#####-----------------#####--------=========:  Apache-2.0                    ##
+## :=========--------#####-----------------#####--------=========:  AGPL-3.0-only                 ##
 ## :=================#####=================#####=================:  Copyright (c) 2026 Credits    ##
 ## :---------======###############################======---------:                                ##
 ## :---------======###############################======---------:  ----------------------------- ##
@@ -64,8 +64,8 @@ ignore = []
 
 [licenses]
 version = 2
-# Every crate is the project's own and under Apache-2.0 (LICENSE, LICENSING.md).
-allow = ["Apache-2.0"]
+# Every crate is the project's own and under AGPL-3.0-only (LICENSE, LICENSING.md).
+allow = ["AGPL-3.0-only"]
 confidence-threshold = 0.93
 # Workspace crates are never published to crates.io, but their licence is still checked.
 private = { ignore = false }

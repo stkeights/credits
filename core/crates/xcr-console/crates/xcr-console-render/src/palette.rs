@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Credits website dark-theme colour tokens (`credits.css`), terminal capability detection,
 //! and ANSI SGR colour writers.
 

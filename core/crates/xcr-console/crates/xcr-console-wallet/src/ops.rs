@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Sealed `wallet.xcr` / multi-profile creation, recovery, compact `xcrsid1_...` stealth short
 //! codes, `@handle.xcr` auto-claim, cursor-paginated stealth auto-sweep, `node.wallet` sweep,
 //! duress `SlotRole::Decoy` isolation, and RPC payment dispatch.

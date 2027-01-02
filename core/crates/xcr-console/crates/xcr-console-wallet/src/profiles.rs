@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Multi-profile wallet path resolution, profile switching, and `<wallet>.pending_handle` /
 //! `<wallet>.claimed_handle` sidecar lifecycle.
 

@@ -9,7 +9,7 @@
 // :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
 // :=========--------###---------------------###--------=========:                                //
 // :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
-// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=========--------#####-----------------#####--------=========:  AGPL-3.0-only                 //
 // :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
 // :---------======###############################======---------:                                //
 // :---------======###############################======---------:  ----------------------------- //
@@ -562,7 +562,7 @@ pub fn licences(ui: &mut Ui, pal: &Palette, st: &mut State) {
         widgets::note(
             ui,
             pal,
-            "Credits Mobile is free and open-source software, licensed under the Apache License, Version 2.0:",
+            "Credits Mobile is free and open-source software, licensed under GNU AGPL v3.0 with Section 7 Additional Permission:",
         );
         let src_url = crate::licences::source_url();
         ui.hyperlink_to(TextRole::Subhead.text(src_url), src_url);
@@ -577,7 +577,7 @@ pub fn licences(ui: &mut Ui, pal: &Palette, st: &mut State) {
     let _ = Card::new().show(ui, &theme, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let open = st.open_licence == Some(LicenceRow::App);
-        if licence_row(ui, pal, "Credits Mobile", "Apache License 2.0", open) {
+        if licence_row(ui, pal, "Credits Mobile", "AGPL-3.0-only + §7", open) {
             toggle(st, LicenceRow::App);
         }
         if open {

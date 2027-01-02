@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! End-to-end Credits Console wallet wrappers delegating 100% to `xcr-wallet` for:
 //! - Shielded-pool era revival & Suite `0x03` emergency exit manifest parsers (`[S5-E1]`)
 //! - `IFR-15` cross-chain HTLC atomic swap offers & 2-of-3 P2P fiat escrow (`atomic_swaps`, `fiat_escrow`)

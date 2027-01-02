@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Owner-signed node reward-split policies (`pay_to.policy`) and post-quantum `ML-KEM-768`
 //! 6-word peer-to-peer device pairing helpers for Credits Console (`IFR-21`).
 

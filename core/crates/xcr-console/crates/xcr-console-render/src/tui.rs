@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Zero-dependency Ratatui-inspired immediate-mode layout, styling, and widget engine
 //! (`#![forbid(unsafe_code)]`) rendering directly onto [`crate::Canvas`].
 

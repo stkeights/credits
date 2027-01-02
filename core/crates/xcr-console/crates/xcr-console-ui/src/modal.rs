@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Floating dimmed-backdrop modal overlay (`overlay_modal`) with secret `•` masking and cursor tracking.
 
 use xcr_console_render::{

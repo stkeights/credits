@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Terminal-escape, C0/C1 control-character, and Unicode BiDi / tag sanitization (pure safe Rust).
 
 /// Returns `true` if `c` is unsafe to emit directly to a terminal or store in interactive fields:

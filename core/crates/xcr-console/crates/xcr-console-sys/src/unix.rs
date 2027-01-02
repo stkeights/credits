@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Native POSIX `termios`, `poll`, `TIOCGWINSZ`, `sigaction`, `/proc`, `kill`, and
 //! async-signal-safe terminal restoration FFI (zero `stty` / `/bin/kill`, architecture-safe
 //! across Linux `x86_64`/`aarch64`/`arm`/`powerpc`/`mips`/`sparc`/`riscv`, Android, macOS, and

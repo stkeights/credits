@@ -4,7 +4,7 @@
 
 Copyright (c) 2026-2027 Sam Keightley and Credits (`XCR`) Contributors.
 
-The source code in this repository is free and open-source software, licensed under the [**Apache License, Version 2.0**](LICENSE) (`Apache-2.0`). It grants broad rights under copyright and patent law so anyone can audit, verify, compile, modify, and distribute the software.
+The source code in this repository is free and open-source software, licensed under the [**Apache License, Version 2.0**](LICENSE) (`AGPL-3.0-only`). It grants broad rights under copyright and patent law so anyone can audit, verify, compile, modify, and distribute the software.
 
 **Copyright licences do not grant trademark rights**, and under Section 6 of the Apache License, Version 2.0, this licence grants no permission to use the trade names, trademarks, service marks, or product names of the project except as required for reasonable and customary use in describing the origin of the work. This policy explains how the **Credits** brand may be used so the community, merchants, exchanges, and independent developers can build freely while everyday users remain protected against impersonation and lookalike forks.
 
@@ -48,5 +48,5 @@ To protect users from confusion, counterfeit binaries, and altered monetary rule
 
 ## 4. Summary Principle
 
-- **The code belongs to everyone** (`Apache-2.0`).
+- **The code belongs to everyone** (`AGPL-3.0-only`).
 - **The name and crest identify one honest, zero-premine network** (`xcr-mainnet-2027`) so users always know which software and ledger they are trusting.

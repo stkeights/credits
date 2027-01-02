@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! 100% safe (`#![forbid(unsafe_code)]`), zero-dependency Linux Desktop Application Container &
 //! System Tray host:
 //! - Pure-Rust X11 wire-protocol client over `UnixStream` (`$DISPLAY` + `~/.Xauthority`

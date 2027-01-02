@@ -29,11 +29,11 @@ All commits must be authored and committed under a human maintainer's identity u
 
 ## Licence of your contribution
 
-By opening a pull request or otherwise contributing, you agree that your contribution is licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`) under Section 5 of that licence, without additional terms (see [LICENSING.md](LICENSING.md)).
+By opening a pull request or otherwise contributing, you agree that your contribution is licensed under the [GNU Affero General Public License, Version 3.0](LICENSE) (`AGPL-3.0-only`, with Section 7 Additional Permission) under Section 5 of that licence, without additional terms (see [LICENSING.md](LICENSING.md)).
 
 ## File header
 
-Every Rust source file (`.rs`) starts with `// SPDX-License-Identifier: Apache-2.0` on line 1, shell and PowerShell scripts carry `# SPDX-License-Identifier: Apache-2.0`, and `deny.toml` carries the 33-line, 100-column Credits Apache-2.0 banner.
+Every Rust source file (`.rs`) starts with `// SPDX-License-Identifier: AGPL-3.0-only` on line 1, shell and PowerShell scripts carry `# SPDX-License-Identifier: AGPL-3.0-only`, and `deny.toml` carries the 33-line, 100-column Credits AGPL-3.0-only banner.
 
 ## Before you open a pull request
 

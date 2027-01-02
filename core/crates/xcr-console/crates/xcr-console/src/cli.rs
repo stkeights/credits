@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Top-level CLI argument routing (`--wallet`, `--miner`, `--no-rain`, `start`, `stop`, `status`,
 //! `run`, `network`, `address`, `balance`, `history`, `verify-backup`, `mine-to`, `reward-split`,
 //! `sweep-node-wallet`, `profiles`, `profile`, `rotate-pq`, `escape-rotate`, `guardian-stateless`,

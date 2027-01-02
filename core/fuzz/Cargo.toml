@@ -2,7 +2,7 @@
 name = "xcr-core-fuzz"
 version = "0.0.0"
 edition = "2024"
-license = "Apache-2.0"
+license = "AGPL-3.0-only"
 publish = false
 description = "Standalone cargo-fuzz / libFuzzer coverage-guided fuzzing suite for Credits (XCR) wire, transport, storage, crypto, CredScript, and STARK verifiers (excluded from xcr-core workspace so xcr-core/Cargo.lock maintains zero third-party crates)."
 

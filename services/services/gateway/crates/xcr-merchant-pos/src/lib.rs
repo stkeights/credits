@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Credits
 
 //! Merchant point-of-sale, signed checkout intents, HMAC-SHA256 webhooks, durable 3-day retry

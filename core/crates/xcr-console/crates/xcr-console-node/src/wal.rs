@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Lossless `credit.wal` checkpoint compaction (`compact-wal`) and damage truncation (`repair-wal`).
 
 use std::fs;

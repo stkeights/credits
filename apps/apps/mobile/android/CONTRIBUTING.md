@@ -39,5 +39,5 @@ CI rejects commits authored by bot/tool identities or carrying AI attribution tr
 ## Licence of your contribution
 
 By opening a pull request or otherwise contributing, you agree that your contribution is licensed
-under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`) in accordance with Section 5 of
+under the [GNU Affero General Public License, Version 3.0](LICENSE) (`AGPL-3.0-only`, with Section 7 Additional Permission) in accordance with Section 5 of
 that licence, without additional terms.

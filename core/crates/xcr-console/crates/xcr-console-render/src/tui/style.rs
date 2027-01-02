@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Ratatui-inspired styling primitives (`Modifier`, `Style`, `Alignment`) in pure zero-dep Rust.
 
 use crate::palette::Rgb;

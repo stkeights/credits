@@ -202,4 +202,4 @@ Pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md) and the projec
 
 ## Licence
 
-Licensed under **Apache-2.0**. See [`LICENSE`](LICENSE) and [`LICENSING.md`](LICENSING.md). Use of the brand is governed by [`TRADEMARK.md`](TRADEMARK.md).
+Licensed under **AGPL-3.0-only**. See [`LICENSE`](LICENSE) and [`LICENSING.md`](LICENSING.md). Use of the brand is governed by [`TRADEMARK.md`](TRADEMARK.md).

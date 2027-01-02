@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! 2D TrueColor cell buffer, rounded frosted-glass cards, pills, and full-frame serialization.
 
 use std::fmt::Write as _;

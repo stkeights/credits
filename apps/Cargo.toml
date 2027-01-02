@@ -16,7 +16,7 @@ members = [
 version = "0.5.7"
 edition = "2024"
 rust-version = "1.100.0"
-license = "Apache-2.0"
+license = "AGPL-3.0-only"
 repository = "https://github.com/stkeights/credits"
 publish = false
 

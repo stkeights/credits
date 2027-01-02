@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Shared UI view-model types, tab definitions, action items, and responsive container geometry.
 
 use xcr_console_render::{

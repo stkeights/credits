@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Shared dashboard chrome: segmented top navigation bar, bottom `LIVE` bar, action bar,
 //! and shared `Network` card / stat tiles.
 

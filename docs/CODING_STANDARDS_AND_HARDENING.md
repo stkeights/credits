@@ -195,7 +195,7 @@ A feature, consensus rule, RPC tag, P2P message tag, or Sans-I/O driver is **NOT
    - No duplicate Cargo package names across sibling `xcr-*` repositories.
    - Never cite unknown concrete claim IDs in `.github/docs/*.md` or place `CLAIM-*` tags inside production `pub fn` doc comments (use `CLAIM-*` wildcard syntax for general prose, or cite only verified IDs from [CLAIMS.md](CLAIMS.md) in tests/docs).
 3. **File Headers & Git Discipline:**
-   - Every source file starts with the canonical 33-line, 100-column Credits Apache-2.0 banner, followed by one blank line, and a `Post-Launch Change Impact` header on boundary-sensitive files.
+   - Every source file starts with the canonical 33-line, 100-column Credits AGPL-3.0-only banner, followed by one blank line, and a `Post-Launch Change Impact` header on boundary-sensitive files.
    - Commits follow Conventional Commits with the human maintainer as author and committer, zero AI attribution trailers (`Co-Authored-By:` for tools/bots is forbidden), and signed commits where configured.
 
 ---

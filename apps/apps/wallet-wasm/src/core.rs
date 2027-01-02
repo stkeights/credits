@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Pure `#![forbid(unsafe_code)]` non-custodial Credits (`XCR`) browser wallet core.
 //!
 //! All key derivation, `XCRENC06` Argon2id + ChaCha20-Poly1305 vault sealing/opening,
